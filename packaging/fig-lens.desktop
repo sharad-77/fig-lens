@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=FigLens
+Comment=Fast visual .fig inspector and MCP bridge for huge Figma exports
+GenericName=Figma Design Inspector
+Exec=fig-lens %U
+Icon=fig-lens
+Terminal=false
+Type=Application
+Categories=Graphics;2DGraphics;
+MimeType=application/x-fig;application/x-jam;
+StartupNotify=true
+StartupWMClass=FigLens
+Keywords=figma;fig;mcp;design;inspector;claude;agy;

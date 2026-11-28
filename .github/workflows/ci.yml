@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Rust + Node + MCP Tests (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build tools (musl + clang + zstd)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools clang llvm zstd
+
+      - name: Setup Rust with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Rust unit tests & lint check
+        working-directory: native/figlens-core
+        run: |
+          cargo check --all-targets
+          cargo test
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build static Rust core (musl)
+        run: FIGLENS_REQUIRE_STATIC_MUSL=1 npm run build:rust
+
+      - name: Run smoke tests (Rust index, CanvasKit render, isolation, MCP)
+        run: npm test

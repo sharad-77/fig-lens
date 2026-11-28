@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' http://127.0.0.1:* data: blob:; img-src 'self' http://127.0.0.1:* data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FigLens — Focused Figma Inspector &amp; MCP Bridge</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <rect x="3" y="3" width="18" height="18" rx="5" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6"/>
+            <rect x="6.5" y="6.5" width="5" height="5" rx="1.5" fill="#38bdf8"/>
+            <rect x="12.5" y="6.5" width="5" height="5" rx="2.5" fill="#818cf8"/>
+            <rect x="6.5" y="12.5" width="11" height="5" rx="1.5" fill="#2dd4bf" fill-opacity="0.85"/>
+          </svg>
+          <span class="brand-name">FigLens</span>
+        </div>
+
+        <button id="btn-open" class="btn btn-primary" type="button" title="Open a local .fig file">
+          Open .fig
+        </button>
+
+        <div id="doc-badge" class="doc-badge muted">No file loaded</div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="memory-badge" class="stat-pill" title="Background Node Worker Memory">Worker: --</div>
+        <button id="btn-mcp-status" class="mcp-pill" type="button" title="View MCP connection config for Claude Code, Codex &amp; Cursor">
+          <span class="status-dot"></span>
+          <span id="mcp-pill-text">MCP :7600</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <main class="workspace">
+      <!-- Left Sidebar: Pages / Screens / Layers / Search -->
+      <aside class="sidebar">
+        <div class="sidebar-pages-wrap">
+          <div class="section-label-row">
+            <span class="section-label">Pages</span>
+            <label class="toggle-mini">
+              <input id="chk-internal-pages" type="checkbox" />
+              <span>Internal</span>
+            </label>
+          </div>
+          <div id="pages-list" class="pages-list"></div>
+        </div>
+
+        <div class="sidebar-search">
+          <input
+            id="search-input"
+            type="search"
+            placeholder="Filter screens or Enter to search all nodes..."
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="segmented-tabs" id="sidebar-tabs">
+          <button class="seg-tab active" data-tab="screens" type="button">Screens</button>
+          <button class="seg-tab" data-tab="layers" type="button">Layers</button>
+          <button class="seg-tab" data-tab="search" type="button">Matches</button>
+        </div>
+
+        <div id="sidebar-panel-screens" class="sidebar-scroll"></div>
+        <div id="sidebar-panel-layers" class="sidebar-scroll hidden"></div>
+        <div id="sidebar-panel-search" class="sidebar-scroll hidden"></div>
+      </aside>
+
+      <!-- Center Viewport: Full Figma Page Canvas & Focused Screen Mode + Multi-Cursor Tools -->
+      <section class="viewport-wrap" id="viewport-wrap">
+        <div class="viewport-toolbar">
+          <div class="vt-group">
+            <div class="mode-pills" id="view-mode-pills">
+              <button class="mode-pill active" data-mode="canvas" type="button" title="Full Figma Page Canvas (all sections &amp; screens laid out)">Full Canvas</button>
+              <button class="mode-pill" data-mode="focus" type="button" title="Isolate selected screen only">Focus Screen</button>
+            </div>
+            <button id="btn-zoom-out" class="btn-icon" type="button" title="Zoom out">-</button>
+            <span id="zoom-readout" class="zoom-readout">100%</span>
+            <button id="btn-zoom-in" class="btn-icon" type="button" title="Zoom in">+</button>
+            <button id="btn-zoom-fit-page" class="btn btn-subtle" type="button" title="Fit entire page layout (Shift+1)">Fit Page</button>
+            <button id="btn-zoom-fit" class="btn btn-subtle" type="button" title="Fit selected screen/element (F)">Fit Sel</button>
+            <button id="btn-zoom-100" class="btn btn-subtle" type="button" title="Actual size 100% (1)">100%</button>
+          </div>
+          <div class="vt-group">
+            <span id="render-queue-pill" class="queue-pill hidden">Rendering...</span>
+            <label class="toggle-chip">
+              <input id="chk-show-boxes" type="checkbox" checked />
+              <span>Inspect Overlay</span>
+            </label>
+            <button id="btn-rerender" class="btn btn-subtle" type="button" title="Force re-render selected screen with CanvasKit">Re-render</button>
+          </div>
+        </div>
+
+        <div id="canvas-stage" class="canvas-stage cursor-select">
+          <!-- Empty State / Recent Files -->
+          <div id="empty-state" class="empty-state">
+            <div class="drop-card">
+              <h2>Drop a huge <code>.fig</code> file here or click Open</h2>
+              <p>
+                Built for 200+ MB, 500k+ node Figma exports. Pan the full design canvas or focus any screen,
+                measure spacings, marquee-select cards, and let your AI coding agent query ONLY your selection via MCP.
+              </p>
+              <button id="btn-open-hero" class="btn btn-primary" type="button">Choose .fig File</button>
+              <div id="recent-list" class="recent-list"></div>
+            </div>
+          </div>
+
+          <!-- Pan/Zoom Transform Container -->
+          <div id="canvas-world" class="canvas-world hidden">
+            <!-- Full Canvas Layers -->
+            <div id="sections-layer" class="sections-layer"></div>
+            <div id="screens-layer" class="screens-layer"></div>
+
+            <!-- Single-Screen Focus Artboard (used in Focus mode) -->
+            <div id="artboard-frame" class="artboard-frame hidden">
+              <img id="screen-image" class="screen-image" alt="Screen preview" draggable="false" />
+              <svg id="hitbox-svg" class="hitbox-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+            </div>
+
+            <!-- World-space Measure/Redlines & Multi-Select SVG Overlay -->
+            <svg id="world-overlay-svg" class="world-overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+
+          <!-- Marquee Drag Box (Viewport Screen-Space) -->
+          <div id="marquee-box" class="marquee-box hidden"></div>
+
+          <!-- Figma-style Bottom Cursor Mode Dock -->
+          <div id="cursor-dock" class="cursor-dock hidden" role="toolbar" aria-label="Canvas Cursor Tools">
+            <button class="cursor-btn active" data-tool="select" type="button" title="Select / Inspect (V) — Click to select, Shift+Click for multi-select, click again to cycle">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+                <path d="M4.5 2.8L15.2 10.1L9.8 11.4L7.2 16.5L4.5 2.8Z"/>
+              </svg>
+              <span>Select</span>
+              <kbd>V</kbd>
+            </button>
+            <button class="cursor-btn" data-tool="hand" type="button" title="Hand / Pan (H or hold Space) — Drag to pan full design canvas">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6.5 10.5V5.2a1.1 1.1 0 0 1 2.2 0v4.3M8.7 9.5V3.9a1.1 1.1 0 0 1 2.2 0v5.6M10.9 9.5V4.8a1.1 1.1 0 0 1 2.2 0v5.7M13.1 10.5V7.1a1.1 1.1 0 0 1 2.2 0v5.2a4.6 4.6 0 0 1-4.6 4.6h-.7a4.6 4.6 0 0 1-3.9-2.2l-2-3.2a1.1 1.1 0 0 1 1.8-1.2l.6.8"/>
+              </svg>
+              <span>Hand</span>
+              <kbd>H</kbd>
+            </button>
+            <button class="cursor-btn" data-tool="measure" type="button" title="Measure / Redlines (I or hold Alt) — Hover elements to inspect px gaps &amp; spacing">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <path d="M3.5 16.5L16.5 3.5M12.5 3.5h4v4M3.5 12.5v4h4M8 8l1.5 1.5M10.5 5.5L12 7M5.5 10.5L7 12"/>
+              </svg>
+              <span>Measure</span>
+              <kbd>I</kbd>
+            </button>
+            <button class="cursor-btn" data-tool="marquee" type="button" title="Box Multi-Select (M) — Drag a rectangle to select multiple elements or cards at once">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.5 2">
+                <rect x="3.5" y="3.5" width="13" height="13" rx="1.5"/>
+              </svg>
+              <span>Box Select</span>
+              <kbd>M</kbd>
+            </button>
+          </div>
+
+          <!-- Floating Hover Tag -->
+          <div id="hover-tooltip" class="hover-tooltip hidden"></div>
+
+          <!-- Loading / Rendering Progress Overlay -->
+          <div id="loading-overlay" class="loading-overlay hidden">
+            <div class="loading-card">
+              <div class="spinner"></div>
+              <div id="loading-title" class="loading-title">Indexing document...</div>
+              <div id="loading-detail" class="loading-detail">Starting worker</div>
+              <div class="progress-track">
+                <div id="loading-bar" class="progress-bar" style="width: 15%"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="canvas-hint" class="canvas-hint">
+          Select (V) • Pan Hand (H / Space) • Measure Redlines (I / Alt) • Box Multi-Select (M) • Scroll to zoom • Shift+Click multi-select
+        </div>
+      </section>
+
+      <!-- Right Inspector: Selection Context for Humans & AI Agents -->
+      <aside class="inspector">
+        <div id="breadcrumbs" class="breadcrumbs"></div>
+
+        <div class="inspector-header">
+          <div class="sel-title-row">
+            <span id="sel-type-badge" class="type-badge">NONE</span>
+            <h2 id="sel-name" class="sel-name">No Selection</h2>
+          </div>
+          <div class="sel-meta-row">
+            <code id="sel-id" class="sel-id">--</code>
+            <span id="sel-dims" class="sel-dims">--</span>
+            <button id="btn-select-parent" class="btn-mini" type="button" disabled title="Select enclosing parent container">↑ Parent</button>
+          </div>
+          <div class="agent-cta-row">
+            <button id="btn-copy-prompt" class="btn btn-accent" type="button" disabled>
+              Copy Selected Context for Agent
+            </button>
+          </div>
+        </div>
+
+        <div class="segmented-tabs" id="inspector-tabs">
+          <button class="seg-tab active" data-tab="props" type="button">Properties</button>
+          <button class="seg-tab" data-tab="jsx" type="button">JSX</button>
+          <button class="seg-tab" data-tab="css" type="button">CSS</button>
+          <button class="seg-tab" data-tab="tokens" type="button">Tokens</button>
+        </div>
+
+        <div id="inspector-panel-props" class="inspector-scroll"></div>
+        <div id="inspector-panel-jsx" class="inspector-scroll hidden"></div>
+        <div id="inspector-panel-css" class="inspector-scroll hidden"></div>
+        <div id="inspector-panel-tokens" class="inspector-scroll hidden"></div>
+      </aside>
+    </main>
+
+    <!-- MCP Config Modal -->
+    <div id="mcp-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>Connect AI Coding Agents via MCP</h3>
+          <button id="btn-close-mcp" class="btn-icon" type="button">×</button>
+        </div>
+        <p class="modal-sub">
+          Point Claude Code, OpenAI Codex, Antigravity, or Cursor at FigLens. Agents will read only what you select
+          via <code>get_selection</code>, <code>get_design_context</code>, and <code>get_screenshot</code>.
+        </p>
+
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <span>HTTP Streamable Endpoint (Recommended)</span>
+            <button class="btn-mini copy-trigger" data-copy-target="mcp-url-code" type="button">Copy URL</button>
+          </div>
+          <pre id="mcp-url-code" class="code-box"></pre>
+        </div>
+
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <span>Claude Code CLI One-Liner</span>
+            <button class="btn-mini copy-trigger" data-copy-target="mcp-cli-code" type="button">Copy Command</button>
+          </div>
+          <pre id="mcp-cli-code" class="code-box"></pre>
+        </div>
+
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <span>Claude / Cursor JSON (HTTP)</span>
+            <button class="btn-mini copy-trigger" data-copy-target="mcp-json-code" type="button">Copy JSON</button>
+          </div>
+          <pre id="mcp-json-code" class="code-box"></pre>
+        </div>
+
+        <div class="mcp-block">
+          <div class="mcp-block-head">
+            <span>Stdio Bridge Config (<code>--mcp-stdio</code>)</span>
+            <button class="btn-mini copy-trigger" data-copy-target="mcp-stdio-code" type="button">Copy JSON</button>
+          </div>
+          <pre id="mcp-stdio-code" class="code-box"></pre>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>
