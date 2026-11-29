@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-BUILD_DIR="${ROOT_DIR}/.build-appimage"
+BUILD_DIR="${FIGLENS_APPIMAGE_BUILD_DIR:-/tmp/fig-lens-build-$$}"
 APP_DIR="${BUILD_DIR}/FigLens.AppDir"
 RUNTIME_DIR="${APP_DIR}/usr/lib/fig-lens"
 APP_PAYLOAD="${RUNTIME_DIR}/resources/app"
@@ -82,8 +82,8 @@ if [[ -d "${RUNTIME_DIR}/locales" ]]; then
 fi
 
 echo "[build-appimage] Installing desktop entry, icons, and cross-distro AppRun..."
-cp "${ROOT_DIR}/packaging/fig-lens.desktop" "${APP_DIR}/fig-lens.desktop"
-cp "${ROOT_DIR}/packaging/fig-lens.desktop" "${APP_DIR}/usr/share/applications/fig-lens.desktop"
+tr -d '\r' < "${ROOT_DIR}/packaging/fig-lens.desktop" > "${APP_DIR}/fig-lens.desktop"
+cp "${APP_DIR}/fig-lens.desktop" "${APP_DIR}/usr/share/applications/fig-lens.desktop"
 cp "${ROOT_DIR}/resources/icons/fig-lens.png" "${APP_DIR}/fig-lens.png"
 cp "${ROOT_DIR}/resources/icons/fig-lens.png" "${APP_DIR}/.DirIcon"
 cp "${ROOT_DIR}/resources/icons/fig-lens.png" "${APP_DIR}/usr/share/icons/hicolor/256x256/apps/fig-lens.png"
