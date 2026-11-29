@@ -2,6 +2,24 @@
 
 All notable changes to **FigLens** will be documented in this file.
 
+## [2.1.0] - 2026-11-29
+
+### Added
+- **Hybrid Live WebGL2 CanvasKit Surface (`src/renderer/gl-canvas.js`, `src/mcp/renderer-esm.js`):**
+  - Renders visible screens directly on hardware WebGL2 via `SkiaRenderer` (`GetWebGLContext` + `MakeWebGLContext` + `MakeOnScreenGLSurface`) with discrete & integrated GPU (Intel/AMD iGPU) resource cache caps (`64 MB`–`128 MB`) and explicit Skia `.delete()` LRU eviction (`MAX_GL_SCREEN_SCENES = 20`).
+  - Automatically falls back to the Worker CPU PNG + HD region crop pipeline whenever hardware WebGL2 is unavailable, detects software rasterizers (`SwiftShader`/`llvmpipe`), loses context, or is manually toggled via the `#gpu-mode-pill` toolbar button.
+- **Zero-Break Linux & Org Font Resolution (`src/core/font-host.js`):**
+  - Indexes Linux system fonts (`fc-list`) plus `~/.config/fig-lens/fonts`, `~/.local/share/fonts`, and `FIG_LENS_FONTS_DIR`, caches downloaded web fonts on disk (`~/.cache/fig-lens/fonts/`) with 24h negative caching & `2.5s` timeouts for missing proprietary org fonts, preserves baked `derivedTextGlyphs`, and falls back missing non-glyph text to `Inter` on isolated render graphs.
+- **Developer Design Tools (`src/core/live-edits.js`, `src/renderer/app.js`):**
+  - **Draw Screen (`S`)**: Draw new screens/frames directly on the canvas (`create_screen`).
+  - **Drag/Reparent Components (`V`)**: Move and reparent child components across containers and screens (`move_node`) with live vector drag previews, green drop-target highlights, multi-hop archive origin tracking, and Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`).
+  - **Crisp Max-Zoom & Zoom-Out Rendering**: Supports up to `16x` crisp zoom with debounced viewport HD region overlays, adaptive `0.25x`/`0.5x` macro thumbnails, spatial grid screen indexing (`1024px` cells), and interaction-aware render throttling.
+- **New MCP & Inspector Asset/Token Capabilities (`src/mcp/tools.js`):**
+  - Added `get_svg`, `export_tokens` (JSON + CSS custom properties), `get_assets`, `get_font_status`, `create_screen`, and `move_node` MCP tools (`19` total tools) plus `Copy SVG` & `Copy Tokens CSS` inspector buttons and Code Connect (`figlens.config.json`/`.figlens.json`) mapping.
+
+### Fixed
+- **Multi-Hop Component Move & Undo Selection Safety:** Fixed `resolveArchiveLocationForNode` for created screens and nested moved-parent child moves, parent/child move ordering (`descMove.order < m.order`), stale selection pruning on `undoEdit()`/`redoEdit()`, WebGL2 stale async scene epochs, and strict `/renderer-esm/mod` `node_modules` path containment.
+
 ## [2.0.0] - 2026-11-28
 
 ### Added

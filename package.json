@@ -1,7 +1,7 @@
 {
   "name": "fig-lens",
   "productName": "FigLens",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Fast, lightweight Linux desktop .fig visual inspector & Figma/OpenPencil-compatible MCP bridge for huge design files.",
   "author": "Sharad Chavda <chavdasharad77@gmail.com>",
   "license": "MIT",
