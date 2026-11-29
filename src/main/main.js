@@ -224,6 +224,11 @@ function createMainWindow() {
   });
 
   mainWindow.setMenuBarVisibility(false);
+  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    if (level >= 3) {
+      console.error(`[renderer:error] ${message} (${sourceId}:${line})`);
+    }
+  });
   mainWindow.loadFile(path.join(APP_ROOT, 'src', 'renderer', 'index.html'));
 
   mainWindow.on('closed', () => {
@@ -258,8 +263,25 @@ function registerIpcHandlers() {
   ipcMain.handle('fig:get-node-context', async (_e, args) => workerBridge.call('getNodeContext', args));
   ipcMain.handle('fig:get-multi-node-context', async (_e, args) => workerBridge.call('getMultiNodeContext', args));
   ipcMain.handle('fig:get-variable-defs', async (_e, args) => workerBridge.call('getVariableDefs', args));
+  ipcMain.handle('fig:get-node-svg', async (_e, args) => workerBridge.call('getNodeSvg', args));
+  ipcMain.handle('fig:export-tokens', async (_e, args) => workerBridge.call('exportTokens', args));
+  ipcMain.handle('fig:get-assets', async (_e, args) => workerBridge.call('getAssets', args));
+  ipcMain.handle('fig:get-font-status', async (_e, args) => workerBridge.call('getFontStatus', args));
+  ipcMain.handle('fig:get-font-catalog', async () => workerBridge.call('getHostFontCatalog'));
+  ipcMain.handle('fig:load-font-bytes', async (_e, args) => {
+    const res = await workerBridge.call('getHostFontBytes', args || {});
+    if (!res?.base64) return null;
+    const buf = Buffer.from(res.base64, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  });
   ipcMain.handle('fig:get-memory', async () => workerBridge.call('getMemoryUsage'));
   ipcMain.handle('fig:get-mcp-info', async () => buildMcpSetupConfigs());
+  ipcMain.handle('fig:get-screen-region', async (_e, args) => workerBridge.call('getScreenRegionRender', args || {}));
+  ipcMain.handle('fig:get-screen-scene', async (_e, args) => workerBridge.call('getScreenScenePayload', args || {}));
+  ipcMain.handle('fig:create-screen', async (_e, args) => workerBridge.call('createScreen', args || {}));
+  ipcMain.handle('fig:move-node', async (_e, args) => workerBridge.call('moveNode', args || {}));
+  ipcMain.handle('fig:undo-edit', async () => workerBridge.call('undoEdit'));
+  ipcMain.handle('fig:redo-edit', async () => workerBridge.call('redoEdit'));
 
   ipcMain.handle('fig:get-screen-bundle', async (_e, args) => {
     const bundle = await workerBridge.call('getScreenBundle', args || {});
@@ -337,6 +359,9 @@ if (!gotLock) {
         });
       });
     }
+  }).catch((err) => {
+    console.error('[fig-lens:boot-error]', err?.stack || err);
+    app.exit(1);
   });
 
   app.on('window-all-closed', () => {

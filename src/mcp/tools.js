@@ -195,6 +195,112 @@ export function createFigLensMcpServer(bridge) {
   );
 
   server.registerTool(
+    'get_svg',
+    {
+      title: 'Export Node / Icon as Vector SVG',
+      description: 'Exports crisp vector SVG markup for an icon, vector graphic, component, or screen (defaults to current selection).',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Figma node ID (omit for current selection).' },
+          layerIds: { type: 'boolean', description: 'Include layer names as SVG id attributes (default true).' },
+          xmlDeclaration: { type: 'boolean', description: 'Include XML header declaration (default false).' },
+        },
+        additionalProperties: false,
+      }),
+    },
+    async ({ nodeId, layerIds = true, xmlDeclaration = false } = {}) => {
+      try {
+        const resolvedId = await resolveTargetNodeId(bridge, nodeId);
+        const res = await bridge.call('getNodeSvg', { nodeId: resolvedId, layerIds, xmlDeclaration });
+        return {
+          content: [
+            jsonText({ nodeId: res.nodeId, name: res.name, width: res.width, height: res.height }),
+            { type: 'text', text: res.svg },
+          ],
+        };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'export_tokens',
+    {
+      title: 'Export Design Tokens & CSS Variables',
+      description: 'Exports design tokens (colors, typography, spacing, radii, and Figma variables) as structured JSON or CSS custom properties.',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Figma node ID (omit for current selection).' },
+          format: { type: 'string', enum: ['json', 'css'], description: 'Output format: "json" or "css" (default "json").' },
+        },
+        additionalProperties: false,
+      }),
+    },
+    async ({ nodeId, format = 'json' } = {}) => {
+      try {
+        const resolvedId = await resolveTargetNodeId(bridge, nodeId);
+        const res = await bridge.call('exportTokens', { nodeId: resolvedId, format });
+        return {
+          content: [format === 'css' ? { type: 'text', text: res.css } : jsonText(res)],
+        };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'get_assets',
+    {
+      title: 'List Embedded Images & Vector Asset Candidates',
+      description: 'Lists embedded raster images (hash, mime, byte size, HTTP asset URL) and SVG-exportable vector/icon nodes for a node/screen or the full document.',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Target node/screen ID (omit for selection or full document manifest).' },
+          includeBase64: { type: 'boolean', description: 'Include base64 image payloads for up to 12 images (default false).' },
+        },
+        additionalProperties: false,
+      }),
+    },
+    async ({ nodeId = null, includeBase64 = false } = {}) => {
+      try {
+        const res = await bridge.call('getAssets', { nodeId, includeBase64 });
+        return { content: [jsonText(res)] };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'get_font_status',
+    {
+      title: 'Inspect Font Resolution & Fallback Status',
+      description: 'Reports font families used in a node/screen and how each resolved (local system/org font, web font, saved Figma glyph outlines, or fallback).',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Figma node ID (omit for current selection).' },
+        },
+        additionalProperties: false,
+      }),
+    },
+    async ({ nodeId } = {}) => {
+      try {
+        const resolvedId = await resolveTargetNodeId(bridge, nodeId);
+        const res = await bridge.call('getFontStatus', { nodeId: resolvedId });
+        return { content: [jsonText(res)] };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
     'get_node',
     {
       title: 'Inspect Single Node Properties & CSS',
@@ -425,6 +531,62 @@ export function createFigLensMcpServer(bridge) {
       try {
         const selection = await bridge.call('selectNodes', { nodeIds, screenId });
         return { content: [jsonText(selection)] };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'create_screen',
+    {
+      title: 'Create New Screen Frame',
+      description: 'Draws/creates a new Screen (FRAME) on the active page at (x, y) with width and height so components can be moved into it.',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          pageId: { type: 'string', description: 'Optional page ID (defaults to active page).' },
+          name: { type: 'string', description: 'Optional screen name (e.g. "Checkout_Screen").' },
+          x: { type: 'number', description: 'World X position on the page (default 0).' },
+          y: { type: 'number', description: 'World Y position on the page (default 0).' },
+          width: { type: 'number', description: 'Width in px (default 390).' },
+          height: { type: 'number', description: 'Height in px (default 844).' },
+        },
+        additionalProperties: false,
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const res = await bridge.call('createScreen', args);
+        return { content: [jsonText(res.screen)] };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  server.registerTool(
+    'move_node',
+    {
+      title: 'Move / Reparent Component Node',
+      description: 'Moves or reparents a component node to another parent container or screen (including newly drawn screens) at local (x, y).',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Component/layer node ID to move.' },
+          targetParentId: { type: 'string', description: 'Destination parent container or screen ID.' },
+          targetScreenId: { type: 'string', description: 'Destination screen ID (optional if targetParentId is provided).' },
+          x: { type: 'number', description: 'New local X coordinate inside targetParentId.' },
+          y: { type: 'number', description: 'New local Y coordinate inside targetParentId.' },
+        },
+        required: ['nodeId'],
+        additionalProperties: false,
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const res = await bridge.call('moveNode', args);
+        return { content: [jsonText({ moved: res.moved, nodeId: res.nodeId, targetScreenId: res.targetScreenId, targetParentId: res.targetParentId, x: res.x, y: res.y })] };
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }

@@ -1,9 +1,15 @@
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { serve } from '@hono/node-server';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createFigLensMcpServer } from './tools.js';
+import {
+  buildRendererEntryModule,
+  getCanvasKitWasmPath,
+  transformModuleFileForBrowser,
+} from './renderer-esm.js';
 
 export const DEFAULT_MCP_PORT = Number(process.env.FIG_LENS_PORT || process.env.PORT || 7600);
 
@@ -129,6 +135,54 @@ export async function startMcpHttpServer(bridge, options = {}) {
         'Cache-Control': 'no-cache',
       },
     });
+  });
+
+  app.get('/renderer-esm/entry.js', () => {
+    return new Response(buildRendererEntryModule(), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      },
+    });
+  });
+
+  app.get('/renderer-esm/node-stub', () => {
+    return new Response('export default {};', {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+  });
+
+  app.get('/renderer-esm/canvaskit.wasm', async () => {
+    const bytes = await fs.readFile(getCanvasKitWasmPath());
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/wasm',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+  });
+
+  app.get('/renderer-esm/mod', (c) => {
+    const file = c.req.query('file');
+    if (!file) return c.notFound();
+    try {
+      const code = transformModuleFileForBrowser(file);
+      return new Response(code, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        },
+      });
+    } catch (err) {
+      return c.text(String(err?.message || err), 404);
+    }
   });
 
   app.all('/mcp', async (c) => {

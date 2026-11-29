@@ -1,6 +1,9 @@
+import { FigLensGLSurface } from './gl-canvas.js';
+
 const figLens = window.figLens;
 
 const MAX_BUNDLE_LRU = 48;
+const MAX_GL_SCREENS_IN_VIEW = 24;
 
 const state = {
   docStatus: null,
@@ -34,15 +37,20 @@ const state = {
   showBoxes: true,
 
   hoverBox: null, // { box, screen, worldRect }
+  dragPreview: null, // { nodeId, name, ghostWorldRect, dropTarget }
+  canUndo: false,
+  canRedo: false,
   lastClickPoint: null,
   lastClickCycleIdx: 0,
   mcpInfo: null,
 };
 
-const renderQueue = [];
+const renderQueue = []; // entries: { screenId, scale }
 const renderInFlightIds = new Set();
 let renderPumpActive = false;
 let tileSyncRaf = 0;
+let hdRegionTimer = 0;
+let hdRegionSeq = 0;
 
 const el = {
   btnOpen: document.getElementById('btn-open'),
@@ -63,6 +71,7 @@ const el = {
   viewportWrap: document.getElementById('viewport-wrap'),
   viewModePills: document.getElementById('view-mode-pills'),
   canvasStage: document.getElementById('canvas-stage'),
+  glCanvas: document.getElementById('gl-canvas'),
   canvasWorld: document.getElementById('canvas-world'),
   sectionsLayer: document.getElementById('sections-layer'),
   screensLayer: document.getElementById('screens-layer'),
@@ -71,6 +80,8 @@ const el = {
   hitboxSvg: document.getElementById('hitbox-svg'),
   worldOverlaySvg: document.getElementById('world-overlay-svg'),
   marqueeBox: document.getElementById('marquee-box'),
+  drawScreenBox: document.getElementById('draw-screen-box'),
+  drawScreenDims: document.getElementById('draw-screen-dims'),
   cursorDock: document.getElementById('cursor-dock'),
   hoverTooltip: document.getElementById('hover-tooltip'),
   emptyState: document.getElementById('empty-state'),
@@ -81,6 +92,7 @@ const el = {
   loadingDetail: document.getElementById('loading-detail'),
   loadingBar: document.getElementById('loading-bar'),
   renderQueuePill: document.getElementById('render-queue-pill'),
+  gpuModePill: document.getElementById('gpu-mode-pill'),
 
   btnZoomOut: document.getElementById('btn-zoom-out'),
   btnZoomIn: document.getElementById('btn-zoom-in'),
@@ -88,6 +100,8 @@ const el = {
   btnZoomFit: document.getElementById('btn-zoom-fit'),
   btnZoom100: document.getElementById('btn-zoom-100'),
   zoomReadout: document.getElementById('zoom-readout'),
+  btnUndo: document.getElementById('btn-undo'),
+  btnRedo: document.getElementById('btn-redo'),
   chkShowBoxes: document.getElementById('chk-show-boxes'),
   btnRerender: document.getElementById('btn-rerender'),
 
@@ -98,6 +112,8 @@ const el = {
   selDims: document.getElementById('sel-dims'),
   btnSelectParent: document.getElementById('btn-select-parent'),
   btnCopyPrompt: document.getElementById('btn-copy-prompt'),
+  btnCopySvg: document.getElementById('btn-copy-svg'),
+  btnCopyTokensCss: document.getElementById('btn-copy-tokens-css'),
 
   inspectorTabs: document.getElementById('inspector-tabs'),
   panelProps: document.getElementById('inspector-panel-props'),
@@ -114,6 +130,91 @@ const el = {
 
   toast: document.getElementById('toast'),
 };
+
+const glSurface = new FigLensGLSurface({
+  canvas: el.glCanvas,
+  stage: el.canvasStage,
+  figLens,
+  onStatusChange({ mode, label, title }) {
+    if (!el.gpuModePill) return;
+    el.gpuModePill.textContent = label;
+    el.gpuModePill.title = title || '';
+    el.gpuModePill.classList.toggle('mode-webgl2', mode === 'webgl2');
+    el.gpuModePill.classList.toggle('mode-fallback', mode === 'cpu-fallback' || mode === 'cpu-manual');
+  },
+  onFallback() {
+    el.artboardFrame.classList.remove('gl-rendered');
+    for (const tileRec of state.screenTiles.values()) {
+      tileRec.el.classList.remove('gl-rendered');
+    }
+    if (state.viewMode === 'canvas') {
+      syncVisibleCanvasTiles();
+    } else {
+      scheduleHdRegionSync();
+    }
+  },
+  onSceneReady(payload) {
+    const sc = state.screenMap.get(payload.screenId);
+    if (!getCachedBundle(payload.screenId) && payload.hitBoxes) {
+      putCachedBundle(payload.screenId, {
+        screenId: payload.screenId,
+        name: payload.name,
+        type: payload.type,
+        width: payload.width,
+        height: payload.height,
+        scale: 1,
+        editVersion: payload.editVersion || 0,
+        hitBoxes: payload.hitBoxes,
+      });
+    }
+    if (sc) {
+      sc.editVersion = payload.editVersion || 0;
+    }
+    const tileRec = state.screenTiles.get(payload.screenId);
+    if (tileRec) {
+      tileRec.el.classList.add('gl-rendered');
+    }
+    if (state.viewMode === 'focus' && state.activeScreenId === payload.screenId) {
+      el.artboardFrame.classList.add('gl-rendered');
+      if (state.screenBundle?.screenId === payload.screenId && !state.screenBundle.hitBoxes?.length && payload.hitBoxes) {
+        state.screenBundle.hitBoxes = payload.hitBoxes;
+        renderLayersPanel(state.screenBundle);
+      }
+      renderWorldOverlay();
+    }
+    syncGlViewportRender();
+  },
+});
+
+function getGlVisibleScreens() {
+  if (!state.pageCanvas) return [];
+  const vb = getViewportWorldBounds(380);
+  const candidates = querySpatialScreens(vb);
+  const activeScreen = state.activeScreenId ? state.screenMap.get(state.activeScreenId) : null;
+  const list = activeScreen && !candidates.includes(activeScreen) ? [...candidates, activeScreen] : candidates;
+  const visible = [];
+  for (const s of list) {
+    const sb = { x0: s.x, y0: s.y, x1: s.x + s.width, y1: s.y + s.height };
+    if (s.id === state.activeScreenId || boxesIntersect(vb, sb)) {
+      visible.push(s);
+    }
+  }
+  return visible;
+}
+
+function syncGlViewportRender() {
+  if (!glSurface.isActive() || !state.docStatus?.loaded) return;
+  const visibleScreens = state.viewMode === 'canvas' ? getGlVisibleScreens() : [];
+  glSurface.scheduleRender({
+    panX: state.panX,
+    panY: state.panY,
+    zoom: state.zoom,
+    viewMode: state.viewMode,
+    visibleScreens,
+    activeScreenId: state.activeScreenId,
+    dragPreview: state.dragPreview,
+  });
+}
 
 function showToast(message) {
   el.toast.textContent = message;
@@ -157,7 +258,7 @@ function getEffectiveCursorTool() {
 
 function updateCursorVisuals() {
   const tool = getEffectiveCursorTool();
-  el.canvasStage.classList.remove('cursor-select', 'cursor-hand', 'cursor-measure', 'cursor-marquee');
+  el.canvasStage.classList.remove('cursor-select', 'cursor-hand', 'cursor-measure', 'cursor-marquee', 'cursor-screen');
   el.canvasStage.classList.add(`cursor-${tool}`);
   for (const btn of el.cursorDock.querySelectorAll('.cursor-btn')) {
     btn.classList.toggle('active', btn.dataset.tool === tool);
@@ -165,6 +266,11 @@ function updateCursorVisuals() {
   if (tool !== 'measure') {
     clearMeasureOverlay();
   }
+}
+
+function updateUndoRedoButtons() {
+  if (el.btnUndo) el.btnUndo.disabled = !state.canUndo;
+  if (el.btnRedo) el.btnRedo.disabled = !state.canRedo;
 }
 
 function setCursorTool(tool) {
@@ -209,6 +315,91 @@ function boxesIntersect(a, b) {
   return a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0;
 }
 
+const SPATIAL_CELL_SIZE = 1024;
+let screenSpatialIndex = { cells: new Map(), oversized: [], screens: [] };
+let interactingUntil = 0;
+let interactionIdleTimer = 0;
+
+function markCanvasInteracting(durationMs = 125) {
+  interactingUntil = Math.max(interactingUntil, Date.now() + durationMs);
+  clearTimeout(interactionIdleTimer);
+  interactionIdleTimer = setTimeout(() => {
+    if (Date.now() >= interactingUntil) {
+      if (state.viewMode === 'canvas') {
+        syncVisibleCanvasTiles();
+        pumpRenderQueue();
+      }
+      scheduleHdRegionSync();
+    }
+  }, durationMs + 10);
+}
+
+function isCanvasInteracting() {
+  return Date.now() < interactingUntil;
+}
+
+function rebuildScreenSpatialIndex(screens = []) {
+  const cells = new Map();
+  const oversized = [];
+  for (let idx = 0; idx < screens.length; idx += 1) {
+    const s = screens[idx];
+    const cx0 = Math.floor(s.x / SPATIAL_CELL_SIZE);
+    const cy0 = Math.floor(s.y / SPATIAL_CELL_SIZE);
+    const cx1 = Math.floor((s.x + s.width) / SPATIAL_CELL_SIZE);
+    const cy1 = Math.floor((s.y + s.height) / SPATIAL_CELL_SIZE);
+    const spanCells = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+    if (spanCells > 64) {
+      oversized.push({ idx, s });
+      continue;
+    }
+    for (let cx = cx0; cx <= cx1; cx += 1) {
+      for (let cy = cy0; cy <= cy1; cy += 1) {
+        const key = `${cx},${cy}`;
+        let bucket = cells.get(key);
+        if (!bucket) {
+          bucket = [];
+          cells.set(key, bucket);
+        }
+        bucket.push({ idx, s });
+      }
+    }
+  }
+  screenSpatialIndex = { cells, oversized, screens };
+}
+
+function querySpatialScreens(rect) {
+  if (!screenSpatialIndex.screens.length) return [];
+  const cx0 = Math.floor(rect.x0 / SPATIAL_CELL_SIZE);
+  const cy0 = Math.floor(rect.y0 / SPATIAL_CELL_SIZE);
+  const cx1 = Math.floor(rect.x1 / SPATIAL_CELL_SIZE);
+  const cy1 = Math.floor(rect.y1 / SPATIAL_CELL_SIZE);
+  const spanCells = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+  if (spanCells > 256) {
+    return screenSpatialIndex.screens;
+  }
+
+  const seen = new Set();
+  const hits = [];
+  for (const item of screenSpatialIndex.oversized) {
+    seen.add(item.idx);
+    hits.push(item);
+  }
+  for (let cx = cx0; cx <= cx1; cx += 1) {
+    for (let cy = cy0; cy <= cy1; cy += 1) {
+      const bucket = screenSpatialIndex.cells.get(`${cx},${cy}`);
+      if (!bucket) continue;
+      for (const item of bucket) {
+        if (!seen.has(item.idx)) {
+          seen.add(item.idx);
+          hits.push(item);
+        }
+      }
+    }
+  }
+  hits.sort((a, b) => a.idx - b.idx);
+  return hits.map((h) => h.s);
+}
+
 function applyCanvasTransform() {
   el.canvasWorld.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
   const inv = 1 / Math.max(0.004, state.zoom);
@@ -228,7 +419,9 @@ function applyCanvasTransform() {
 
   // Keep SVG overlay stroke widths crisp across zoom levels
   renderWorldOverlay();
+  syncGlViewportRender();
   scheduleCanvasSync();
+  scheduleHdRegionSync();
 }
 
 function fitWorldRectToViewport(rx, ry, rw, rh, { maxZoom = 1, pad = 56 } = {}) {
@@ -315,10 +508,11 @@ function smartInitialCameraForPage(focusScreenId = null) {
 
 function zoomAt(factor, clientX, clientY) {
   state.userMovedCanvas = true;
+  markCanvasInteracting(135);
   const rect = el.canvasStage.getBoundingClientRect();
   const cx = (clientX ?? rect.left + rect.width / 2) - rect.left;
   const cy = (clientY ?? rect.top + rect.height / 2) - rect.top;
-  const nextZoom = Math.max(0.004, Math.min(8, state.zoom * factor));
+  const nextZoom = Math.max(0.004, Math.min(16, state.zoom * factor));
   const ratio = nextZoom / state.zoom;
   state.panX = cx - (cx - state.panX) * ratio;
   state.panY = cy - (cy - state.panY) * ratio;
@@ -403,9 +597,15 @@ async function applyDocumentStatus(status) {
   }
   state._appliedDocSig = sig;
   state.docStatus = status;
+  state.canUndo = Boolean(status?.canUndo);
+  state.canRedo = Boolean(status?.canRedo);
+  updateUndoRedoButtons();
   state.screenBundles.clear();
   clearCanvasTiles();
+  clearHdRegionOverlays();
   renderQueue.length = 0;
+  glSurface.setDocumentKey(status?.docKey || null);
+  el.artboardFrame.classList.remove('gl-rendered');
 
   if (!status?.loaded) {
     el.docBadge.textContent = 'No file loaded';
@@ -457,10 +657,14 @@ async function activatePage(pageId, { focusScreenId = null, selectNodeIds = null
   await loadScreensForPage(pageId);
   const canvasData = await figLens.getPageCanvas({ pageId });
   state.pageCanvas = canvasData;
+  state.canUndo = Boolean(canvasData.canUndo);
+  state.canRedo = Boolean(canvasData.canRedo);
+  updateUndoRedoButtons();
   state.screenMap.clear();
   for (const s of canvasData.screens || []) {
     state.screenMap.set(s.id, s);
   }
+  rebuildScreenSpatialIndex(canvasData.screens || []);
 
   const targetScreenId =
     (focusScreenId && state.screenMap.has(focusScreenId) ? focusScreenId : null) ||
@@ -590,7 +794,9 @@ async function jumpToScreen(screenId, { selectNodeIds = null, force = false } = 
 async function loadFocusScreen(screenId, { selectNodeIds = null, force = false } = {}) {
   try {
     setLoading(true, 'Materializing & rendering screen...', `Screen ${screenId}`, 45);
-    const bundle = await figLens.getScreenBundle({ screenId, scale: 1, force });
+    const scMeta = state.screenMap.get(screenId) || { width: 1200, height: 900 };
+    const initialScale = Math.max(1, computeDesiredTileScale(scMeta, { minScale: 1 }));
+    const bundle = await figLens.getScreenBundle({ screenId, scale: initialScale, force });
     putCachedBundle(screenId, bundle);
     state.activeScreenId = screenId;
     state.screenBundle = bundle;
@@ -598,9 +804,19 @@ async function loadFocusScreen(screenId, { selectNodeIds = null, force = false }
     el.sectionsLayer.classList.add('hidden');
     el.screensLayer.classList.add('hidden');
     el.artboardFrame.classList.remove('hidden');
+    clearHdRegionOverlays();
     el.artboardFrame.style.width = `${bundle.width}px`;
     el.artboardFrame.style.height = `${bundle.height}px`;
     el.screenImage.src = bundle.renderUrl || bundle.pngDataUrl;
+
+    if (glSurface.isActive()) {
+      if (force) glSurface.invalidateScreen(screenId);
+      const editVer = scMeta.editVersion || bundle.editVersion || 0;
+      el.artboardFrame.classList.toggle('gl-rendered', glSurface.hasScreen(screenId, editVer));
+      glSurface.enqueueScreen(screenId, editVer, true);
+    } else {
+      el.artboardFrame.classList.remove('gl-rendered');
+    }
 
     renderHitboxSvgInto(el.hitboxSvg, bundle);
     renderLayersPanel(bundle);
@@ -608,6 +824,7 @@ async function loadFocusScreen(screenId, { selectNodeIds = null, force = false }
 
     fitScreenToViewport();
     setLoading(false);
+    scheduleHdRegionSync();
 
     const targets = selectNodeIds?.length ? selectNodeIds : [bundle.screenId];
     await selectElements(targets, { pushToWorker: true });
@@ -706,12 +923,181 @@ function scheduleCanvasSync() {
   });
 }
 
+let hasMoreVisibleRenderWork = false;
+
+function computeDesiredTileScale(sc, { minScale = 0.25 } = {}) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.max(1, sc?.width || 1);
+  const h = Math.max(1, sc?.height || 1);
+  const maxDim = Math.max(w, h);
+  const effZoom = Math.max(0.01, state.zoom * dpr);
+  const pixelSpan = maxDim * effZoom;
+
+  let desired;
+  if (pixelSpan < 240 && minScale < 1) {
+    // Fast crisp thumbnail when zoomed out across many screens
+    desired = pixelSpan < 90 ? 0.25 : 0.5;
+  } else if (effZoom <= 1.2) {
+    desired = 1;
+  } else if (effZoom <= 2.4) {
+    desired = 2;
+  } else {
+    desired = 4;
+  }
+
+  const maxSideScale = 4096 / maxDim;
+  const maxAreaScale = Math.sqrt(16_000_000 / Math.max(1, w * h));
+  const safeCap = Math.max(0.25, Math.min(4, maxSideScale, maxAreaScale));
+
+  const tiers = [4, 2, 1, 0.5, 0.25];
+  for (const t of tiers) {
+    if (t <= desired && t <= safeCap + 0.01) {
+      return Math.max(minScale, t);
+    }
+  }
+  return Math.max(minScale, 0.25);
+}
+
+function clearHdRegionOverlays(onlyScreenId = null) {
+  if (!onlyScreenId) {
+    for (const ov of document.querySelectorAll('.hd-region-overlay')) {
+      ov.remove();
+    }
+    return;
+  }
+  const tileRec = state.screenTiles.get(onlyScreenId);
+  tileRec?.el.querySelector('.hd-region-overlay')?.remove();
+  if (state.viewMode === 'focus' && state.activeScreenId === onlyScreenId) {
+    el.artboardFrame.querySelector('.hd-region-overlay')?.remove();
+  }
+}
+
+function scheduleHdRegionSync() {
+  clearTimeout(hdRegionTimer);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (!state.docStatus?.loaded) return;
+  if (state.zoom * dpr <= 1.25) {
+    clearHdRegionOverlays();
+    return;
+  }
+  const waitMs = isCanvasInteracting() ? Math.max(95, interactingUntil - Date.now() + 20) : 95;
+  hdRegionTimer = setTimeout(() => {
+    if (!isCanvasInteracting()) {
+      syncHdRegionOverlays();
+    }
+  }, waitMs);
+}
+
+async function syncHdRegionOverlays() {
+  if (!state.docStatus?.loaded) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const effScale = Math.min(16, state.zoom * dpr);
+  if (effScale <= 1.25) {
+    clearHdRegionOverlays();
+    return;
+  }
+
+  const seq = ++hdRegionSeq;
+  const stageW = el.canvasStage.clientWidth || 800;
+  const stageH = el.canvasStage.clientHeight || 600;
+  const vpWorld = getViewportWorldBounds(120);
+
+  const targets = [];
+  if (state.viewMode === 'focus' && state.screenBundle) {
+    const sc = state.screenBundle;
+    if (glSurface.isActive() && glSurface.hasScreen(sc.screenId, sc.editVersion || 0)) {
+      clearHdRegionOverlays();
+      return;
+    }
+    const bundleScale = sc.scale || 1;
+    if (effScale > bundleScale * 1.15) {
+      const rx0 = Math.max(0, vpWorld.x0);
+      const ry0 = Math.max(0, vpWorld.y0);
+      const rx1 = Math.min(sc.width, vpWorld.x1);
+      const ry1 = Math.min(sc.height, vpWorld.y1);
+      if (rx1 > rx0 + 2 && ry1 > ry0 + 2) {
+        targets.push({ screenId: sc.screenId, container: el.artboardFrame, rx0, ry0, rx1, ry1 });
+      }
+    }
+  } else if (state.viewMode === 'canvas') {
+    const candidates = [];
+    const glActive = glSurface.isActive();
+    for (const [sid, tileRec] of state.screenTiles) {
+      const s = tileRec.screen;
+      if (glActive && glSurface.hasScreen(sid, s.editVersion || 0)) continue;
+      const sb = { x0: s.x, y0: s.y, x1: s.x + s.width, y1: s.y + s.height };
+      if (!boxesIntersect(vpWorld, sb)) continue;
+      const bundle = getCachedBundle(sid);
+      const curScale = bundle?.scale || s.renderedScale || 1;
+      if (effScale <= curScale * 1.15) continue;
+      const cx = s.x + s.width / 2;
+      const cy = s.y + s.height / 2;
+      const distSq = (cx - vpWorld.centerX) ** 2 + (cy - vpWorld.centerY) ** 2;
+      candidates.push({ sid, tileRec, s, distSq });
+    }
+    candidates.sort((a, b) => a.distSq - b.distSq);
+    for (const c of candidates.slice(0, 2)) {
+      const rx0 = Math.max(0, vpWorld.x0 - c.s.x);
+      const ry0 = Math.max(0, vpWorld.y0 - c.s.y);
+      const rx1 = Math.min(c.s.width, vpWorld.x1 - c.s.x);
+      const ry1 = Math.min(c.s.height, vpWorld.y1 - c.s.y);
+      if (rx1 > rx0 + 2 && ry1 > ry0 + 2) {
+        targets.push({ screenId: c.sid, container: c.tileRec.el, rx0, ry0, rx1, ry1 });
+      }
+    }
+  }
+
+  if (!targets.length) {
+    if (stageW > 0 && stageH > 0) clearHdRegionOverlays();
+    return;
+  }
+
+  for (const t of targets) {
+    try {
+      const res = await figLens.getScreenRegion({
+        screenId: t.screenId,
+        rx0: t.rx0,
+        ry0: t.ry0,
+        rx1: t.rx1,
+        ry1: t.ry1,
+        scale: effScale,
+      });
+      if (seq !== hdRegionSeq) return;
+      let ov = t.container.querySelector('.hd-region-overlay');
+      if (!ov) {
+        ov = document.createElement('img');
+        ov.className = 'hd-region-overlay';
+        ov.alt = '';
+        ov.draggable = false;
+        const svgSibling = t.container.querySelector('.hitbox-svg');
+        if (svgSibling) t.container.insertBefore(ov, svgSibling);
+        else t.container.appendChild(ov);
+      }
+      ov.style.left = `${res.rx0}px`;
+      ov.style.top = `${res.ry0}px`;
+      ov.style.width = `${res.rx1 - res.rx0}px`;
+      ov.style.height = `${res.ry1 - res.ry0}px`;
+      ov.src = `data:${res.mimeType || 'image/png'};base64,${res.base64}`;
+    } catch {
+      // Non-fatal region overlay fallback
+    }
+  }
+}
+
 function syncVisibleCanvasTiles() {
   if (state.viewMode !== 'canvas' || !state.pageCanvas) return;
   const vb = getViewportWorldBounds(380);
-  const screens = state.pageCanvas.screens || [];
+  const candidateScreens = querySpatialScreens(vb);
+  const activeScreen = state.activeScreenId ? state.screenMap.get(state.activeScreenId) : null;
+  const screens =
+    activeScreen && !candidateScreens.includes(activeScreen)
+      ? [...candidateScreens, activeScreen]
+      : candidateScreens;
   const visibleIds = new Set();
   const visibleUnrendered = [];
+
+  const glActive = glSurface.isActive();
+  const glCandidates = [];
 
   for (const s of screens) {
     const sb = { x0: s.x, y0: s.y, x1: s.x + s.width, y1: s.y + s.height };
@@ -724,68 +1110,93 @@ function syncVisibleCanvasTiles() {
         el.screensLayer.appendChild(created.el);
       }
       const tileRec = state.screenTiles.get(s.id);
+      tileRec.screen = s;
       tileRec.el.classList.toggle('active-screen', isSel);
+
+      const hasGl = glActive && glSurface.hasScreen(s.id, s.editVersion || 0);
+      tileRec.el.classList.toggle('gl-rendered', hasGl);
+
+      const cx = s.x + s.width / 2;
+      const cy = s.y + s.height / 2;
+      const distSq = (cx - vb.centerX) ** 2 + (cy - vb.centerY) ** 2;
+
+      if (glActive && !hasGl) {
+        glCandidates.push({ id: s.id, editVersion: s.editVersion || 0, distSq, isSel });
+      }
 
       const bundle = getCachedBundle(s.id);
       if (bundle && !tileRec.svg.dataset.populated) {
         renderHitboxSvgInto(tileRec.svg, bundle);
       }
 
-      const pixelSpan = Math.max(s.width * state.zoom, s.height * state.zoom);
+      if (hasGl) {
+        continue;
+      }
+
+      const desiredScale = computeDesiredTileScale(s);
+      const currentScale = bundle?.scale || s.renderedScale || 0;
       const hasImg = Boolean(bundle?.renderUrl || bundle?.pngDataUrl || s.renderUrl);
-      if (!hasImg && (pixelSpan >= 40 || isSel)) {
-        const cx = s.x + s.width / 2;
-        const cy = s.y + s.height / 2;
-        const distSq = (cx - vb.centerX) ** 2 + (cy - vb.centerY) ** 2;
-        visibleUnrendered.push({ id: s.id, distSq });
+      const editStale = Boolean(bundle && (s.editVersion || 0) > (bundle.editVersion || 0));
+      const needsUpgrade = hasImg && desiredScale > currentScale * 1.35 && currentScale < 4;
+
+      if (!hasImg || needsUpgrade || editStale) {
+        visibleUnrendered.push({ id: s.id, distSq, scale: desiredScale, force: editStale });
       }
     }
   }
 
-  // Unmount offscreen tiles beyond a generous pool budget so DOM stays tiny
-  if (state.screenTiles.size > 160) {
-    for (const [id, tileRec] of state.screenTiles) {
-      if (!visibleIds.has(id)) {
-        tileRec.el.remove();
-        state.screenTiles.delete(id);
-      }
+  if (glActive && glCandidates.length > 0 && !isCanvasInteracting()) {
+    glCandidates.sort((a, b) => a.distSq - b.distSq);
+    for (const c of glCandidates.slice(0, MAX_GL_SCREENS_IN_VIEW)) {
+      glSurface.enqueueScreen(c.id, c.editVersion, c.isSel);
     }
-  } else {
-    for (const [id, tileRec] of state.screenTiles) {
-      if (!visibleIds.has(id)) {
-        tileRec.el.remove();
-        state.screenTiles.delete(id);
-      }
+  }
+  syncGlViewportRender();
+
+  for (const [id, tileRec] of state.screenTiles) {
+    if (!visibleIds.has(id)) {
+      tileRec.el.remove();
+      state.screenTiles.delete(id);
     }
   }
 
   // Rebuild prioritized background render queue from closest visible screens
   if (visibleUnrendered.length > 0) {
     visibleUnrendered.sort((a, b) => a.distSq - b.distSq);
-    const keep = visibleUnrendered.slice(0, 18).map((x) => x.id);
-    for (const id of keep) {
-      if (!renderInFlightIds.has(id) && !renderQueue.includes(id)) {
-        renderQueue.push(id);
+    const keep = visibleUnrendered.slice(0, 24);
+    hasMoreVisibleRenderWork = visibleUnrendered.length > keep.length;
+    for (const item of keep) {
+      const alreadyQueued = renderQueue.find((q) => q.screenId === item.id);
+      if (!renderInFlightIds.has(item.id) && !alreadyQueued) {
+        renderQueue.push({ screenId: item.id, scale: item.scale, force: item.force });
+      } else if (alreadyQueued && item.scale > alreadyQueued.scale) {
+        alreadyQueued.scale = item.scale;
       }
     }
     pumpRenderQueue();
+  } else {
+    hasMoreVisibleRenderWork = false;
   }
 }
 
-async function ensureScreenBundle(screenId, { priority = false, force = false } = {}) {
+async function ensureScreenBundle(screenId, { priority = false, force = false, scale = null } = {}) {
   if (!screenId) return null;
+  const sc = state.screenMap.get(screenId);
+  const targetScale = scale ?? computeDesiredTileScale(sc || { width: 800, height: 600 }, { minScale: priority ? 1 : 0.25 });
+
   if (!force) {
     const cached = getCachedBundle(screenId);
-    if (cached) return cached;
+    const editOk = !sc || (cached?.editVersion || 0) >= (sc.editVersion || 0);
+    if (cached && editOk && (cached.scale || 1) >= targetScale * 0.95) {
+      return cached;
+    }
   }
 
   if (priority) {
-    // Move to front if queued
-    const qIdx = renderQueue.indexOf(screenId);
+    const qIdx = renderQueue.findIndex((q) => q.screenId === screenId);
     if (qIdx !== -1) renderQueue.splice(qIdx, 1);
   }
 
-  const sc = state.screenMap.get(screenId);
   const tileRec = state.screenTiles.get(screenId);
   if (tileRec && !tileRec.el.classList.contains('rendered')) {
     const phMeta = tileRec.ph.querySelector('.ph-meta');
@@ -794,10 +1205,12 @@ async function ensureScreenBundle(screenId, { priority = false, force = false } 
 
   renderInFlightIds.add(screenId);
   try {
-    const bundle = await figLens.getScreenBundle({ screenId, scale: 1, force });
+    const bundle = await figLens.getScreenBundle({ screenId, scale: targetScale, force });
     putCachedBundle(screenId, bundle);
-    if (sc && bundle.renderUrl) {
-      sc.renderUrl = bundle.renderUrl;
+    if (sc) {
+      sc.renderUrl = bundle.renderUrl || bundle.pngDataUrl;
+      sc.renderedScale = bundle.scale;
+      sc.editVersion = bundle.editVersion || 0;
     }
     const curTile = state.screenTiles.get(screenId);
     if (curTile) {
@@ -822,28 +1235,29 @@ async function ensureScreenBundle(screenId, { priority = false, force = false } 
 }
 
 async function pumpRenderQueue() {
-  if (renderPumpActive) return;
+  if (renderPumpActive || isCanvasInteracting()) return;
   renderPumpActive = true;
   try {
     while (renderQueue.length > 0 && state.viewMode === 'canvas') {
-      const nextId = renderQueue.shift();
-      if (!nextId) continue;
-      // Skip if user panned away before this tile's turn
-      if (!state.screenTiles.has(nextId)) continue;
-      const sc = state.screenMap.get(nextId);
-      if (sc && !sc.renderUrl) {
-        el.renderQueuePill.textContent = `Rendering visible (${renderQueue.length + 1})...`;
-        el.renderQueuePill.classList.remove('hidden');
-        try {
-          await ensureScreenBundle(nextId, { priority: false });
-        } catch {
-          // Ignore non-fatal tile render failure and move on
-        }
+      const job = renderQueue.shift();
+      if (!job?.screenId) continue;
+      if (!state.screenTiles.has(job.screenId)) continue;
+      el.renderQueuePill.textContent = `Rendering visible (${renderQueue.length + 1})...`;
+      el.renderQueuePill.classList.remove('hidden');
+      try {
+        await ensureScreenBundle(job.screenId, { priority: false, scale: job.scale, force: Boolean(job.force) });
+      } catch {
+        // Ignore non-fatal tile render failure and move on
       }
     }
   } finally {
     renderPumpActive = false;
     el.renderQueuePill.classList.add('hidden');
+    if (hasMoreVisibleRenderWork && state.viewMode === 'canvas') {
+      setTimeout(() => syncVisibleCanvasTiles(), 16);
+    } else {
+      scheduleHdRegionSync();
+    }
   }
 }
 
@@ -1044,6 +1458,8 @@ function renderInspector(ctx) {
   el.selId.textContent = ctx.multiSelect ? `${ctx.count} IDs` : n.id;
   el.selDims.textContent = `${n.bounds.width} × ${n.bounds.height} px`;
   el.btnCopyPrompt.disabled = false;
+  if (el.btnCopySvg) el.btnCopySvg.disabled = false;
+  if (el.btnCopyTokensCss) el.btnCopyTokensCss.disabled = false;
   el.btnSelectParent.disabled = ctx.multiSelect || crumbs.length < 2;
   el.btnSelectParent.dataset.parentId = !ctx.multiSelect && crumbs.length >= 2 ? crumbs[crumbs.length - 2].id : '';
 
@@ -1321,10 +1737,10 @@ function findHitsAtWorldPoint(wx, wy) {
     return { hits: matches, screenId: state.screenBundle.screenId };
   }
 
-  // Canvas mode: check visible screens from front to back
-  const visibleScreens = [...state.screenTiles.values()].map((t) => t.screen);
-  for (let sIdx = visibleScreens.length - 1; sIdx >= 0; sIdx -= 1) {
-    const sc = visibleScreens[sIdx];
+  // Canvas mode: query spatial index at point (front-most last -> reverse iterate)
+  const candidateScreens = querySpatialScreens({ x0: wx, y0: wy, x1: wx, y1: wy });
+  for (let sIdx = candidateScreens.length - 1; sIdx >= 0; sIdx -= 1) {
+    const sc = candidateScreens[sIdx];
     if (wx >= sc.x && wx <= sc.x + sc.width && wy >= sc.y && wy <= sc.y + sc.height) {
       const bundle = getCachedBundle(sc.id);
       if (!bundle?.hitBoxes) {
@@ -1417,6 +1833,35 @@ function renderWorldOverlay() {
 
   if (tool === 'measure' && state.hoverBox) {
     appendMeasureOverlayParts(parts);
+  }
+
+  if (state.dragPreview) {
+    const dp = state.dragPreview;
+    if (dp.dropTarget?.worldRect) {
+      const tr = dp.dropTarget.worldRect;
+      const dSw = Math.max(0.5, invRaw * 2.2);
+      parts.push(
+        `<rect x="${tr.x}" y="${tr.y}" width="${tr.w}" height="${tr.h}" fill="rgba(16, 185, 129, 0.1)" stroke="#10b981" stroke-width="${dSw}" />`
+      );
+      const label = `Drop into → ${dp.dropTarget.label}`;
+      const fs = invRaw * 11;
+      const bh = invRaw * 18;
+      const bw = Math.max(invRaw * 80, label.length * invRaw * 6.5 + invRaw * 12);
+      const lx = tr.x;
+      const ly = tr.y - bh - invRaw * 4;
+      parts.push(`<rect x="${lx}" y="${ly}" width="${bw}" height="${bh}" rx="${invRaw * 4}" fill="#10b981" />`);
+      parts.push(
+        `<text x="${lx + invRaw * 6}" y="${ly + invRaw * 12.5}" fill="#052e16" font-family="ui-sans-serif,sans-serif" font-weight="700" font-size="${fs}">${escapeHtml(label)}</text>`
+      );
+    }
+    if (dp.ghostWorldRect) {
+      const gr = dp.ghostWorldRect;
+      const gSw = Math.max(0.5, invRaw * 1.8);
+      const gDash = `${gSw * 3} ${gSw * 2}`;
+      parts.push(
+        `<rect x="${gr.x}" y="${gr.y}" width="${gr.w}" height="${gr.h}" fill="rgba(56, 189, 248, 0.2)" stroke="#38bdf8" stroke-width="${gSw}" stroke-dasharray="${gDash}" />`
+      );
+    }
   }
 
   el.worldOverlaySvg.innerHTML = parts.join('');
@@ -1553,9 +1998,145 @@ function pickMarqueeNodesInScreen(bundle, ox, oy, mRect) {
   return (roots.length > 0 ? roots : pool).slice(0, 20).map((b) => b.id);
 }
 
+const CONTAINER_NODE_TYPES = new Set(['FRAME', 'GROUP', 'COMPONENT', 'COMPONENT_SET', 'SECTION']);
+
+function collectSubtreeIdsFromBundle(bundle, rootId) {
+  const excluded = new Set([rootId]);
+  if (!bundle?.hitBoxes) return excluded;
+  let added = true;
+  while (added) {
+    added = false;
+    for (const b of bundle.hitBoxes) {
+      if (!excluded.has(b.id) && b.pid && excluded.has(b.pid)) {
+        excluded.add(b.id);
+        added = true;
+      }
+    }
+  }
+  return excluded;
+}
+
+function findDropTargetAtWorldPoint(wx, wy, draggedNodeId, excludeSet) {
+  const pickInScreen = (sc, bundle, ox, oy) => {
+    const boxes = bundle?.hitBoxes || [];
+    for (let i = boxes.length - 1; i >= 0; i -= 1) {
+      const b = boxes[i];
+      if (excludeSet.has(b.id)) continue;
+      if (b.depth > 0 && !CONTAINER_NODE_TYPES.has(b.type)) continue;
+      const lx = wx - ox;
+      const ly = wy - oy;
+      if (lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h) {
+        return {
+          screenId: sc.id,
+          parentId: b.id,
+          label: b.depth === 0 ? sc.name : `${b.name} (${sc.name})`,
+          worldRect: { x: ox + b.x, y: oy + b.y, w: b.w, h: b.h },
+        };
+      }
+    }
+    return {
+      screenId: sc.id,
+      parentId: sc.id,
+      label: sc.name,
+      worldRect: { x: ox, y: oy, w: sc.width, h: sc.height },
+    };
+  };
+
+  if (state.viewMode === 'focus' && state.screenBundle) {
+    const sc = state.screenMap.get(state.screenBundle.screenId) || {
+      id: state.screenBundle.screenId,
+      name: state.screenBundle.name,
+      width: state.screenBundle.width,
+      height: state.screenBundle.height,
+    };
+    return pickInScreen(sc, state.screenBundle, 0, 0);
+  }
+
+  const visibleScreens = [...state.screenTiles.values()].map((t) => t.screen);
+  for (let i = visibleScreens.length - 1; i >= 0; i -= 1) {
+    const sc = visibleScreens[i];
+    if (wx >= sc.x && wx <= sc.x + sc.width && wy >= sc.y && wy <= sc.y + sc.height) {
+      return pickInScreen(sc, getCachedBundle(sc.id), sc.x, sc.y);
+    }
+  }
+  return null;
+}
+
+async function applyLiveDocumentMutation(res, { focusNodeIds = null } = {}) {
+  if (!res) return;
+  if (typeof res.canUndo === 'boolean') state.canUndo = res.canUndo;
+  if (typeof res.canRedo === 'boolean') state.canRedo = res.canRedo;
+  updateUndoRedoButtons();
+
+  if (res.pageCanvas) {
+    state.pageCanvas = res.pageCanvas;
+    state.screenMap.clear();
+    for (const s of res.pageCanvas.screens || []) {
+      state.screenMap.set(s.id, s);
+    }
+    rebuildScreenSpatialIndex(res.pageCanvas.screens || []);
+  }
+
+  await loadScreensForPage(state.activePageId);
+
+  const affected = new Set(res.affectedScreenIds || []);
+  if (res.screen?.id) affected.add(res.screen.id);
+  if (res.targetScreenId) affected.add(res.targetScreenId);
+  if (res.fromScreenId) affected.add(res.fromScreenId);
+
+  for (const sid of affected) {
+    state.screenBundles.delete(sid);
+    glSurface.invalidateScreen(sid);
+    clearHdRegionOverlays(sid);
+    const tileRec = state.screenTiles.get(sid);
+    if (tileRec && !state.screenMap.has(sid)) {
+      tileRec.el.remove();
+      state.screenTiles.delete(sid);
+    }
+  }
+
+  if (state.viewMode === 'canvas') {
+    syncVisibleCanvasTiles();
+    for (const sid of affected) {
+      if (state.screenMap.has(sid)) {
+        const sc = state.screenMap.get(sid);
+        if (glSurface.isActive()) {
+          glSurface.enqueueScreen(sid, sc.editVersion || 0, true);
+        }
+        const targetScale = computeDesiredTileScale(sc, { minScale: sid === state.activeScreenId ? 1 : 0.25 });
+        await ensureScreenBundle(sid, { priority: true, force: true, scale: targetScale });
+      }
+    }
+  } else if (state.activeScreenId && affected.has(state.activeScreenId)) {
+    const targetSid = res.targetScreenId || state.activeScreenId;
+    await loadFocusScreen(targetSid, { selectNodeIds: focusNodeIds || state.selectedNodeIds, force: true });
+    return;
+  }
+
+  const nextActiveScreen = res.targetScreenId || res.screen?.id || state.activeScreenId;
+  if (nextActiveScreen && state.screenMap.has(nextActiveScreen)) {
+    state.activeScreenId = nextActiveScreen;
+    const activeBundle = getCachedBundle(nextActiveScreen);
+    if (activeBundle) {
+      state.screenBundle = activeBundle;
+      renderLayersPanel(activeBundle);
+    }
+    renderScreensList();
+  }
+
+  if (focusNodeIds?.length) {
+    await selectElements(focusNodeIds, { pushToWorker: false });
+  } else if (res.selection?.selectedNodeIds?.length) {
+    await selectElements(res.selection.selectedNodeIds, { pushToWorker: false });
+  }
+  renderWorldOverlay();
+}
+
 function setupViewportInteractions() {
   let panning = false;
   let marqueeDragging = false;
+  let screenDrawing = false;
+  let componentDragging = null;
   let suppressNextClick = false;
   let dragStartClientX = 0;
   let dragStartClientY = 0;
@@ -1566,9 +2147,36 @@ function setupViewportInteractions() {
     btn.addEventListener('click', () => setCursorTool(btn.dataset.tool));
   }
 
-  window.addEventListener('keydown', (e) => {
+  window.addEventListener('keydown', async (e) => {
     const inInput = document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA';
     if (inInput) return;
+
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
+      e.preventDefault();
+      if (e.shiftKey) {
+        const res = await figLens.redoEdit();
+        if (res?.changed) {
+          await applyLiveDocumentMutation(res);
+          showToast(`Redo: ${res.label}`);
+        }
+      } else {
+        const res = await figLens.undoEdit();
+        if (res?.changed) {
+          await applyLiveDocumentMutation(res);
+          showToast(`Undo: ${res.label}`);
+        }
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || e.key === 'Y')) {
+      e.preventDefault();
+      const res = await figLens.redoEdit();
+      if (res?.changed) {
+        await applyLiveDocumentMutation(res);
+        showToast(`Redo: ${res.label}`);
+      }
+      return;
+    }
 
     if (e.code === 'Space') {
       state.spaceDown = true;
@@ -1578,6 +2186,8 @@ function setupViewportInteractions() {
       updateCursorVisuals();
     } else if (e.key === 'v' || e.key === 'V') {
       setCursorTool('select');
+    } else if (e.key === 's' || e.key === 'S') {
+      setCursorTool('screen');
     } else if (e.key === 'h' || e.key === 'H') {
       setCursorTool('hand');
     } else if (e.key === 'i' || e.key === 'I') {
@@ -1594,7 +2204,14 @@ function setupViewportInteractions() {
       applyCanvasTransform();
     } else if (e.key === 'Escape') {
       el.mcpModal.classList.add('hidden');
+      state.dragPreview = null;
+      componentDragging = null;
+      screenDrawing = false;
+      el.drawScreenBox.classList.add('hidden');
       setCursorTool('select');
+      glSurface.clearDragPreview();
+      syncGlViewportRender();
+      renderWorldOverlay();
     }
   });
 
@@ -1636,6 +2253,45 @@ function setupViewportInteractions() {
       el.marqueeBox.style.width = '0px';
       el.marqueeBox.style.height = '0px';
       el.marqueeBox.classList.remove('hidden');
+      return;
+    }
+
+    if (e.button === 0 && tool === 'screen') {
+      e.preventDefault();
+      screenDrawing = true;
+      dragStartClientX = e.clientX;
+      dragStartClientY = e.clientY;
+      const stageRect = el.canvasStage.getBoundingClientRect();
+      el.drawScreenBox.style.left = `${e.clientX - stageRect.left}px`;
+      el.drawScreenBox.style.top = `${e.clientY - stageRect.top}px`;
+      el.drawScreenBox.style.width = '0px';
+      el.drawScreenBox.style.height = '0px';
+      el.drawScreenDims.textContent = 'Drag to size screen';
+      el.drawScreenBox.classList.remove('hidden');
+      return;
+    }
+
+    if (e.button === 0 && tool === 'select') {
+      const { wx, wy } = clientToWorld(e.clientX, e.clientY);
+      const hitRes = findHitsAtWorldPoint(wx, wy);
+      if (hitRes.hits.length > 0 && !hitRes.unmaterialized) {
+        const chosen = hitRes.hits.find((h) => state.selectedNodeIds.includes(h.id)) || hitRes.hits[0];
+        if (chosen && !state.screenMap.has(chosen.id) && chosen.depth > 0) {
+          const bundle = state.viewMode === 'focus' ? state.screenBundle : getCachedBundle(hitRes.screenId);
+          componentDragging = {
+            active: false,
+            nodeId: chosen.id,
+            name: chosen.name,
+            screenId: hitRes.screenId,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            startWx: wx,
+            startWy: wy,
+            origWorldRect: toWorldRect(chosen, hitRes.screenId),
+            excludeSet: collectSubtreeIdsFromBundle(bundle, chosen.id),
+          };
+        }
+      }
     }
   });
 
@@ -1643,6 +2299,7 @@ function setupViewportInteractions() {
 
   window.addEventListener('mousemove', (e) => {
     if (panning) {
+      markCanvasInteracting(120);
       state.panX = origPanX + (e.clientX - dragStartClientX);
       state.panY = origPanY + (e.clientY - dragStartClientY);
       applyCanvasTransform();
@@ -1660,6 +2317,54 @@ function setupViewportInteractions() {
       el.marqueeBox.style.width = `${w}px`;
       el.marqueeBox.style.height = `${h}px`;
       return;
+    }
+
+    if (screenDrawing) {
+      const stageRect = el.canvasStage.getBoundingClientRect();
+      const x0 = Math.min(dragStartClientX, e.clientX) - stageRect.left;
+      const y0 = Math.min(dragStartClientY, e.clientY) - stageRect.top;
+      const w = Math.abs(e.clientX - dragStartClientX);
+      const h = Math.abs(e.clientY - dragStartClientY);
+      const p0 = clientToWorld(dragStartClientX, dragStartClientY);
+      const p1 = clientToWorld(e.clientX, e.clientY);
+      const ww = Math.max(1, Math.round(Math.abs(p1.wx - p0.wx)));
+      const wh = Math.max(1, Math.round(Math.abs(p1.wy - p0.wy)));
+      el.drawScreenBox.style.left = `${x0}px`;
+      el.drawScreenBox.style.top = `${y0}px`;
+      el.drawScreenBox.style.width = `${w}px`;
+      el.drawScreenBox.style.height = `${h}px`;
+      el.drawScreenDims.textContent = `${ww} × ${wh}`;
+      return;
+    }
+
+    if (componentDragging) {
+      const dist = Math.hypot(e.clientX - componentDragging.startClientX, e.clientY - componentDragging.startClientY);
+      if (dist >= 5) {
+        componentDragging.active = true;
+      }
+      if (componentDragging.active) {
+        const { wx, wy } = clientToWorld(e.clientX, e.clientY);
+        const dx = wx - componentDragging.startWx;
+        const dy = wy - componentDragging.startWy;
+        const ghostWorldRect = {
+          x: componentDragging.origWorldRect.x + dx,
+          y: componentDragging.origWorldRect.y + dy,
+          w: componentDragging.origWorldRect.w,
+          h: componentDragging.origWorldRect.h,
+        };
+        const dropTarget = findDropTargetAtWorldPoint(wx, wy, componentDragging.nodeId, componentDragging.excludeSet);
+        state.dragPreview = {
+          nodeId: componentDragging.nodeId,
+          sourceScreenId: componentDragging.screenId,
+          name: componentDragging.name,
+          ghostWorldRect,
+          dropTarget,
+        };
+        el.hoverTooltip.classList.add('hidden');
+        syncGlViewportRender();
+        renderWorldOverlay();
+        return;
+      }
     }
 
     if (!state.docStatus?.loaded) return;
@@ -1733,6 +2438,67 @@ function setupViewportInteractions() {
       }
       // Fall through as normal click if user didn't drag
     }
+
+    if (screenDrawing) {
+      screenDrawing = false;
+      el.drawScreenBox.classList.add('hidden');
+      suppressNextClick = true;
+      setTimeout(() => {
+        suppressNextClick = false;
+      }, 60);
+      const p0 = clientToWorld(dragStartClientX, dragStartClientY);
+      const p1 = clientToWorld(e.clientX, e.clientY);
+      const draggedPx = Math.hypot(e.clientX - dragStartClientX, e.clientY - dragStartClientY);
+      const x = draggedPx >= 12 ? Math.round(Math.min(p0.wx, p1.wx)) : Math.round(p1.wx - 195);
+      const y = draggedPx >= 12 ? Math.round(Math.min(p0.wy, p1.wy)) : Math.round(p1.wy - 422);
+      const width = draggedPx >= 12 ? Math.max(40, Math.round(Math.abs(p1.wx - p0.wx))) : 390;
+      const height = draggedPx >= 12 ? Math.max(40, Math.round(Math.abs(p1.wy - p0.wy))) : 844;
+
+      try {
+        const res = await figLens.createScreen({ pageId: state.activePageId, x, y, width, height });
+        setCursorTool('select');
+        await applyLiveDocumentMutation(res, { focusNodeIds: [res.screen.id] });
+        showToast(`Created ${res.screen.name} (${width}×${height})`);
+      } catch (err) {
+        showToast(`Create screen failed: ${err.message}`);
+      }
+      return;
+    }
+
+    if (componentDragging) {
+      const drag = componentDragging;
+      const preview = state.dragPreview;
+      componentDragging = null;
+      state.dragPreview = null;
+      glSurface.clearDragPreview();
+      syncGlViewportRender();
+      renderWorldOverlay();
+
+      if (drag.active && preview?.dropTarget) {
+        suppressNextClick = true;
+        setTimeout(() => {
+          suppressNextClick = false;
+        }, 60);
+        const dt = preview.dropTarget;
+        const gr = preview.ghostWorldRect;
+        const localX = Math.round(gr.x - dt.worldRect.x);
+        const localY = Math.round(gr.y - dt.worldRect.y);
+        try {
+          const res = await figLens.moveNode({
+            nodeId: drag.nodeId,
+            targetParentId: dt.parentId,
+            targetScreenId: dt.screenId,
+            x: localX,
+            y: localY,
+          });
+          await applyLiveDocumentMutation(res, { focusNodeIds: [drag.nodeId] });
+          showToast(`Moved "${drag.name}" → ${dt.label}`);
+        } catch (err) {
+          showToast(`Move failed: ${err.message}`);
+        }
+        return;
+      }
+    }
   });
 
   el.canvasStage.addEventListener('click', async (e) => {
@@ -1743,7 +2509,7 @@ function setupViewportInteractions() {
     if (!state.docStatus?.loaded) return;
     if (e.target.closest('.cursor-dock')) return;
     const tool = getEffectiveCursorTool();
-    if (e.button !== 0 || tool === 'hand') return;
+    if (e.button !== 0 || tool === 'hand' || tool === 'screen') return;
 
     const { wx, wy } = clientToWorld(e.clientX, e.clientY);
     let hitRes = findHitsAtWorldPoint(wx, wy);
@@ -1907,6 +2673,7 @@ function wireEvents() {
         if (state.viewMode === 'focus') fitScreenToViewport();
         else smartInitialCameraForPage(state.activeScreenId);
       } else {
+        syncGlViewportRender();
         scheduleCanvasSync();
       }
     });
@@ -1918,12 +2685,46 @@ function wireEvents() {
     renderWorldOverlay();
   });
 
+  el.gpuModePill?.addEventListener('click', () => {
+    if (!glSurface.probe?.ok) {
+      showToast(glSurface.probe?.reason || 'Hardware WebGL2 unavailable — using CPU PNG fallback');
+      return;
+    }
+    const nextDisabled = glSurface.isActive();
+    glSurface.setManualCpuMode(nextDisabled);
+    showToast(nextDisabled ? 'Switched to Worker CPU PNG pipeline' : 'Enabled Hybrid WebGL2 CanvasKit rendering');
+    if (!nextDisabled && state.docStatus?.loaded) {
+      if (state.viewMode === 'focus') {
+        loadFocusScreen(state.activeScreenId, { selectNodeIds: state.selectedNodeIds });
+      } else {
+        syncVisibleCanvasTiles();
+      }
+    }
+  });
+
   el.btnRerender.addEventListener('click', async () => {
     if (!state.activeScreenId) return;
+    glSurface.invalidateScreen(state.activeScreenId);
     if (state.viewMode === 'focus') {
       await loadFocusScreen(state.activeScreenId, { selectNodeIds: state.selectedNodeIds, force: true });
     } else {
       await jumpToScreen(state.activeScreenId, { selectNodeIds: state.selectedNodeIds, force: true });
+    }
+  });
+
+  el.btnUndo.addEventListener('click', async () => {
+    const res = await figLens.undoEdit();
+    if (res?.changed) {
+      await applyLiveDocumentMutation(res);
+      showToast(`Undo: ${res.label}`);
+    }
+  });
+
+  el.btnRedo.addEventListener('click', async () => {
+    const res = await figLens.redoEdit();
+    if (res?.changed) {
+      await applyLiveDocumentMutation(res);
+      showToast(`Redo: ${res.label}`);
     }
   });
 
@@ -1967,6 +2768,30 @@ function wireEvents() {
     showToast(`Copied agent prompt for "${c.node.name}"`);
   });
 
+  el.btnCopySvg?.addEventListener('click', async () => {
+    const targetId = state.selectedNodeId || state.activeScreenId;
+    if (!targetId) return;
+    try {
+      const res = await figLens.getNodeSvg({ nodeId: targetId, layerIds: true, xmlDeclaration: false });
+      await figLens.copyText(res.svg);
+      showToast(`Copied SVG (${res.width}×${res.height})`);
+    } catch (err) {
+      showToast(`SVG export failed: ${err.message}`);
+    }
+  });
+
+  el.btnCopyTokensCss?.addEventListener('click', async () => {
+    const targetId = state.selectedNodeId || state.activeScreenId;
+    if (!targetId) return;
+    try {
+      const res = await figLens.exportTokens({ nodeId: targetId, format: 'css' });
+      await figLens.copyText(res.css);
+      showToast(`Copied CSS tokens (${res.counts?.colors || 0} colors, ${res.counts?.variables || 0} vars)`);
+    } catch (err) {
+      showToast(`Token export failed: ${err.message}`);
+    }
+  });
+
   el.btnMcpStatus.addEventListener('click', async () => {
     await refreshMcpInfo();
     el.mcpModal.classList.remove('hidden');
@@ -1991,6 +2816,10 @@ function wireEvents() {
 
   figLens.onDocumentOpened((status) => {
     applyDocumentStatus(status);
+  });
+
+  figLens.onDocumentEdited((res) => {
+    applyLiveDocumentMutation(res);
   });
 
   figLens.onSelectionChanged(async (sel) => {
@@ -2024,6 +2853,8 @@ async function init() {
   setupViewportInteractions();
   updateCursorVisuals();
   await refreshMcpInfo();
+  const mcpOrigin = state.mcpInfo?.mcpUrl ? new URL(state.mcpInfo.mcpUrl).origin : '';
+  await glSurface.init(mcpOrigin).catch(() => false);
   await refreshRecentList();
   const status = await figLens.getStatus();
   if (status?.loaded) {

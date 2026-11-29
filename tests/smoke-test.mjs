@@ -287,6 +287,24 @@ async function run() {
             return svcWarm.getVariableDefs(params.nodeId);
           case 'getNodeScreenshot':
             return svcWarm.getNodeScreenshot(params.nodeId, params);
+          case 'getNodeSvg':
+            return svcWarm.getNodeSvg(params.nodeId, params);
+          case 'exportTokens':
+            return svcWarm.exportTokens(params);
+          case 'getAssets':
+            return svcWarm.getAssets(params);
+          case 'getFontStatus':
+            return svcWarm.getFontStatus(params.nodeId);
+          case 'getScreenRegionRender':
+            return svcWarm.getScreenRegionRender(params.screenId, params);
+          case 'createScreen':
+            return svcWarm.createScreen(params);
+          case 'moveNode':
+            return svcWarm.moveNode(params);
+          case 'undoEdit':
+            return svcWarm.undoEdit();
+          case 'redoEdit':
+            return svcWarm.redoEdit();
           case 'readAssetFile': {
             const a = await svcWarm.readAssetFile(params.docKey, params.hash);
             return a ? { mime: a.mime, base64: Buffer.from(a.data).toString('base64') } : null;
@@ -323,6 +341,10 @@ async function run() {
       'get_selection',
       'get_design_context',
       'get_screenshot',
+      'get_svg',
+      'export_tokens',
+      'get_assets',
+      'get_font_status',
       'get_node',
       'get_jsx',
       'get_metadata',
@@ -332,6 +354,8 @@ async function run() {
       'list_screens',
       'get_page_tree',
       'select_nodes',
+      'create_screen',
+      'move_node',
       'open_file',
     ]) {
       assert.ok(toolNames.includes(expected), `Missing MCP tool: ${expected}`);
@@ -378,6 +402,207 @@ async function run() {
     const renderHttp = await fetch(`${server.baseUrl}/renders/${openResWarm.docKey}/${safeFileName}`);
     assert.equal(renderHttp.status, 200);
     assert.equal(renderHttp.headers.get('content-type'), 'image/png');
+
+    // 7. Verify zoomed-out thumbnail (0.25x), high-DPI (2x), and max-zoom 8x viewport region render
+    const thumbBundle = await svcWarm.getScreenBundle(targetScreen.id, { scale: 0.25 });
+    assert.ok(thumbBundle.pngPath && fs.existsSync(thumbBundle.pngPath), 'Expected 0.25x thumbnail PNG');
+    const hdRegion = await svcWarm.getScreenRegionRender(targetScreen.id, {
+      rx0: 10,
+      ry0: 10,
+      rx1: Math.min(targetScreen.width, 160),
+      ry1: Math.min(targetScreen.height, 140),
+      scale: 8,
+    });
+    const regionBytes = Buffer.from(hdRegion.base64, 'base64');
+    assert.deepEqual([...regionBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], 'Invalid region PNG magic');
+    console.log(`[smoke] PASS zoomed-out 0.25x thumbnail & crisp 8x region crop (${regionBytes.byteLength} bytes)`);
+
+    // 8. Verify Draw Screen + Drag/Move Child Component Across Screens + Undo/Redo + Live MCP Sync
+    const createScreenResp = await rpcCall(server.mcpUrl, 8, 'tools/call', {
+      name: 'create_screen',
+      arguments: { name: 'Custom_Target_Screen', x: 2200, y: 80, width: 420, height: 800 },
+    });
+    assert.ok(!createScreenResp.result?.isError, `create_screen failed: ${JSON.stringify(createScreenResp)}`);
+    const newScreen = JSON.parse(createScreenResp.result.content[0].text);
+    assert.equal(newScreen.name, 'Custom_Target_Screen');
+
+    const moveResp = await rpcCall(server.mcpUrl, 9, 'tools/call', {
+      name: 'move_node',
+      arguments: {
+        nodeId: subFrame.id,
+        targetParentId: newScreen.id,
+        targetScreenId: newScreen.id,
+        x: 24,
+        y: 36,
+      },
+    });
+    assert.ok(!moveResp.result?.isError, `move_node failed: ${JSON.stringify(moveResp)}`);
+
+    const newScreenBundle = await svcWarm.getScreenBundle(newScreen.id, { scale: 1 });
+    assert.ok(newScreenBundle.pngBuffer && newScreenBundle.pngBuffer.byteLength > 0, 'Expected live PNG for newly drawn screen');
+    assert.ok(
+      newScreenBundle.hitBoxes.some((b) => b.id === subFrame.id && Math.round(b.x) === 24 && Math.round(b.y) === 36),
+      'Moved component should appear inside new screen hitBoxes at (24, 36)'
+    );
+
+    const oldScreenAfterMove = await svcWarm.getScreenBundle(targetScreen.id, { scale: 1 });
+    assert.ok(
+      !oldScreenAfterMove.hitBoxes.some((b) => b.id === subFrame.id),
+      'Moved component should no longer appear in source screen hitBoxes'
+    );
+
+    const movedCtxResp = await rpcCall(server.mcpUrl, 10, 'tools/call', {
+      name: 'get_design_context',
+      arguments: { nodeId: subFrame.id, includeScreenshot: true },
+    });
+    assert.ok(!movedCtxResp.result?.isError, 'get_design_context on moved node failed');
+    const movedCtx = JSON.parse(movedCtxResp.result.content[0].text);
+    assert.equal(movedCtx.screenId, newScreen.id);
+
+    const undoRes = await svcWarm.undoEdit();
+    assert.equal(undoRes.changed, true);
+    const oldScreenAfterUndo = await svcWarm.getScreenBundle(targetScreen.id, { scale: 1 });
+    assert.ok(
+      oldScreenAfterUndo.hitBoxes.some((b) => b.id === subFrame.id),
+      'Undo should restore moved component back to source screen'
+    );
+
+    const redoRes = await svcWarm.redoEdit();
+    assert.equal(redoRes.changed, true);
+    const newScreenAfterRedo = await svcWarm.getScreenBundle(newScreen.id, { scale: 1 });
+    assert.ok(
+      newScreenAfterRedo.hitBoxes.some((b) => b.id === subFrame.id),
+      'Redo should re-apply moved component into new screen'
+    );
+    console.log('[smoke] PASS Draw Screen, cross-screen component move/reparent, Undo/Redo, and live MCP sync');
+
+    // 9. Verify SVG export, Design Tokens CSS/JSON, Assets manifest, and Font Status MCP tools
+    const svgResp = await rpcCall(server.mcpUrl, 11, 'tools/call', {
+      name: 'get_svg',
+      arguments: { nodeId: subFrame.id },
+    });
+    assert.ok(!svgResp.result?.isError, `get_svg failed: ${JSON.stringify(svgResp)}`);
+    const svgText = svgResp.result.content.find((c) => c.type === 'text' && c.text.includes('<svg'))?.text || '';
+    assert.ok(svgText.includes('<svg') && svgText.includes('</svg>'), 'Expected valid SVG markup');
+
+    const tokensCssResp = await rpcCall(server.mcpUrl, 12, 'tools/call', {
+      name: 'export_tokens',
+      arguments: { nodeId: targetScreen.id, format: 'css' },
+    });
+    assert.ok(!tokensCssResp.result?.isError, 'export_tokens css failed');
+    assert.ok(tokensCssResp.result.content[0].text.includes(':root {'), 'Expected CSS :root variables block');
+
+    const assetsResp = await rpcCall(server.mcpUrl, 13, 'tools/call', {
+      name: 'get_assets',
+      arguments: { nodeId: targetScreen.id },
+    });
+    assert.ok(!assetsResp.result?.isError, 'get_assets failed');
+    const assetsJson = JSON.parse(assetsResp.result.content[0].text);
+    assert.ok(typeof assetsJson.totalDocumentImages === 'number');
+
+    const fontStatusResp = await rpcCall(server.mcpUrl, 14, 'tools/call', {
+      name: 'get_font_status',
+      arguments: { nodeId: targetScreen.id },
+    });
+    assert.ok(!fontStatusResp.result?.isError, 'get_font_status failed');
+    const fontStatusJson = JSON.parse(fontStatusResp.result.content[0].text);
+    assert.ok(fontStatusJson.totalTextNodes >= 1, 'Expected text nodes in font status');
+    console.log(
+      `[smoke] PASS get_svg (${svgText.length} chars), export_tokens, get_assets (${assetsJson.imagesCount} imgs, ${assetsJson.vectorCandidatesCount} vectors), get_font_status (${fontStatusJson.localFamiliesIndexed} local font families)`
+    );
+
+    // 10. Verify WebGL2 renderer scene payload & ESM / CanvasKit WASM HTTP endpoints
+    const scenePayload = await svcWarm.getScreenScenePayload(newScreen.id, { includeHitBoxes: true });
+    assert.equal(scenePayload.screenId, newScreen.id);
+    assert.ok(scenePayload.scene?.nodes?.length >= 2, 'Expected serialized SceneGraph nodes for GL canvas');
+    assert.ok(
+      scenePayload.hitBoxes.some((b) => b.id === subFrame.id),
+      'Expected moved component inside GL scene payload'
+    );
+
+    const entryRes = await fetch(`${server.baseUrl}/renderer-esm/entry.js`);
+    assert.equal(entryRes.status, 200, 'Expected 200 on /renderer-esm/entry.js');
+    const entryJs = await entryRes.text();
+    assert.ok(entryJs.includes('SkiaRenderer') && entryJs.includes('getCanvasKit'));
+
+    const modMatch = entryJs.match(/\/renderer-esm\/mod\?file=[^"']+/);
+    assert.ok(modMatch, 'Expected rewritten /renderer-esm/mod URL in entry.js');
+    const modRes = await fetch(`${server.baseUrl}${modMatch[0]}`);
+    assert.equal(modRes.status, 200, 'Expected 200 on /renderer-esm/mod');
+
+    const wasmRes = await fetch(`${server.baseUrl}/renderer-esm/canvaskit.wasm`);
+    assert.equal(wasmRes.status, 200, 'Expected 200 on /renderer-esm/canvaskit.wasm');
+    const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
+    assert.deepEqual([...wasmBytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], 'Expected valid WASM magic bytes');
+
+    const fontCatalog = await svcWarm.getHostFontCatalog();
+    assert.ok(Array.isArray(fontCatalog), 'Expected host font catalog array');
+    console.log(
+      `[smoke] PASS WebGL2 scene payload (${scenePayload.scene.nodes.length} nodes), ESM module server & canvaskit.wasm (${Math.round(wasmBytes.byteLength / 1024)} KB)`
+    );
+
+    // 11. Battle tests: path traversal guard, empty created screen SVG/tokens, multi-hop child move, undo selection prune, & MCP concurrency
+    const trav1 = await fetch(`${server.baseUrl}/renderer-esm/mod?file=${encodeURIComponent('/etc/passwd')}`);
+    assert.equal(trav1.status, 404, 'Path traversal outside node_modules must return 404');
+    const trav2 = await fetch(`${server.baseUrl}/renderer-esm/mod?file=${encodeURIComponent(path.join(process.cwd(), 'package.json'))}`);
+    assert.equal(trav2.status, 404, 'Root package.json outside node_modules must return 404');
+
+    const { screen: emptyScreen } = await svcWarm.createScreen({
+      name: 'Battle_Empty_Screen',
+      x: 3400,
+      y: 0,
+      width: 320,
+      height: 640,
+    });
+    const emptySvg = await svcWarm.getNodeSvg(emptyScreen.id);
+    assert.ok(emptySvg.svg.includes('<svg'), 'Expected SVG export on empty created screen');
+    const emptyTokens = await svcWarm.exportTokens({ nodeId: emptyScreen.id, format: 'css' });
+    assert.ok(emptyTokens.css.includes(':root {'), 'Expected CSS tokens on empty created screen');
+
+    // Move nested child out of already-moved parent subFrame (multi-hop cross-screen reparenting)
+    const nestedInsideSub = newScreenAfterRedo.hitBoxes.find((b) => b.id !== newScreen.id && b.id !== subFrame.id);
+    if (nestedInsideSub) {
+      await svcWarm.moveNode({
+        nodeId: nestedInsideSub.id,
+        targetParentId: emptyScreen.id,
+        targetScreenId: emptyScreen.id,
+        x: 16,
+        y: 20,
+      });
+      const emptyPayload = await svcWarm.getScreenScenePayload(emptyScreen.id, { includeHitBoxes: true });
+      assert.ok(
+        emptyPayload.hitBoxes.some((b) => b.id === nestedInsideSub.id),
+        'Multi-hop child moved out of grafted parent must appear in destination screen'
+      );
+      const sourcePayloadAfterHop = await svcWarm.getScreenScenePayload(newScreen.id, { includeHitBoxes: true });
+      assert.ok(
+        !sourcePayloadAfterHop.hitBoxes.some((b) => b.id === nestedInsideSub.id),
+        'Multi-hop child must be pruned from intermediate moved parent screen'
+      );
+      await svcWarm.undoEdit(); // undo multi-hop move
+    }
+
+    // Undo creation of emptyScreen and verify stale selection is pruned cleanly
+    const undoCreate = await svcWarm.undoEdit();
+    assert.equal(undoCreate.changed, true);
+    assert.ok(
+      !undoCreate.selection.selectedNodeIds.includes(emptyScreen.id),
+      'Undo of createScreen must prune deleted screen ID from active selection'
+    );
+
+    // Parallel MCP HTTP JSON-RPC concurrency burst
+    const parallelCalls = await Promise.all([
+      rpcCall(server.mcpUrl, 21, 'tools/call', { name: 'get_svg', arguments: { nodeId: subFrame.id } }),
+      rpcCall(server.mcpUrl, 22, 'tools/call', { name: 'export_tokens', arguments: { nodeId: targetScreen.id, format: 'css' } }),
+      rpcCall(server.mcpUrl, 23, 'tools/call', { name: 'get_assets', arguments: { nodeId: targetScreen.id } }),
+      rpcCall(server.mcpUrl, 24, 'tools/call', { name: 'get_font_status', arguments: { nodeId: targetScreen.id } }),
+      rpcCall(server.mcpUrl, 25, 'tools/call', { name: 'get_design_context', arguments: { nodeId: subFrame.id } }),
+      rpcCall(server.mcpUrl, 26, 'tools/call', { name: 'get_screenshot', arguments: { nodeId: targetScreen.id } }),
+    ]);
+    for (const r of parallelCalls) {
+      assert.ok(!r.error && !r.result?.isError, `Parallel MCP call failed: ${JSON.stringify(r)}`);
+    }
+    console.log('[smoke] PASS Battle tests: path guard, empty screen export, multi-hop move, undo selection prune, & 6x parallel MCP calls');
 
     console.log(`[smoke] PASS MCP HTTP JSON-RPC (${toolNames.length} tools), image screenshots, and warm lazy context`);
     console.log('[smoke] ALL CHECKS PASSED');

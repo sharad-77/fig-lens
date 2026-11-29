@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' http://127.0.0.1:* data: blob:; img-src 'self' http://127.0.0.1:* data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' http://127.0.0.1:* data: blob:; img-src 'self' http://127.0.0.1:* data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' http://127.0.0.1:* 'wasm-unsafe-eval';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FigLens — Focused Figma Inspector &amp; MCP Bridge</title>
   <link rel="stylesheet" href="./styles.css" />
@@ -90,6 +90,9 @@
           </div>
           <div class="vt-group">
             <span id="render-queue-pill" class="queue-pill hidden">Rendering...</span>
+            <button id="gpu-mode-pill" class="gpu-mode-pill" type="button" title="Toggle Hybrid Hardware WebGL2 vs Worker CPU PNG rendering">GPU: Checking...</button>
+            <button id="btn-undo" class="btn btn-subtle" type="button" disabled title="Undo (Ctrl+Z)">Undo</button>
+            <button id="btn-redo" class="btn btn-subtle" type="button" disabled title="Redo (Ctrl+Shift+Z)">Redo</button>
             <label class="toggle-chip">
               <input id="chk-show-boxes" type="checkbox" checked />
               <span>Inspect Overlay</span>
@@ -112,6 +115,9 @@
             </div>
           </div>
 
+          <!-- Hardware WebGL2 CanvasKit Live Vector Layer -->
+          <canvas id="gl-canvas" class="gl-canvas hidden"></canvas>
+
           <!-- Pan/Zoom Transform Container -->
           <div id="canvas-world" class="canvas-world hidden">
             <!-- Full Canvas Layers -->
@@ -128,17 +134,25 @@
             <svg id="world-overlay-svg" class="world-overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
           </div>
 
-          <!-- Marquee Drag Box (Viewport Screen-Space) -->
+          <!-- Marquee / Draw Screen Drag Boxes (Viewport Screen-Space) -->
           <div id="marquee-box" class="marquee-box hidden"></div>
+          <div id="draw-screen-box" class="draw-screen-box hidden"><span id="draw-screen-dims" class="draw-screen-dims"></span></div>
 
           <!-- Figma-style Bottom Cursor Mode Dock -->
           <div id="cursor-dock" class="cursor-dock hidden" role="toolbar" aria-label="Canvas Cursor Tools">
-            <button class="cursor-btn active" data-tool="select" type="button" title="Select / Inspect (V) — Click to select, Shift+Click for multi-select, click again to cycle">
+            <button class="cursor-btn active" data-tool="select" type="button" title="Select / Move Component (V) — Click to select, drag child component to move across parents/screens">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
                 <path d="M4.5 2.8L15.2 10.1L9.8 11.4L7.2 16.5L4.5 2.8Z"/>
               </svg>
               <span>Select</span>
               <kbd>V</kbd>
+            </button>
+            <button class="cursor-btn" data-tool="screen" type="button" title="Draw Screen / Frame (S) — Drag on canvas to create a new screen frame">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <path d="M6 2.5v15M14 2.5v15M2.5 6h15M2.5 14h15"/>
+              </svg>
+              <span>Screen</span>
+              <kbd>S</kbd>
             </button>
             <button class="cursor-btn" data-tool="hand" type="button" title="Hand / Pan (H or hold Space) — Drag to pan full design canvas">
               <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -180,7 +194,7 @@
         </div>
 
         <div id="canvas-hint" class="canvas-hint">
-          Select (V) • Pan Hand (H / Space) • Measure Redlines (I / Alt) • Box Multi-Select (M) • Scroll to zoom • Shift+Click multi-select
+          Select/Drag (V) • Draw Screen (S) • Hand (H / Space) • Measure (I / Alt) • Box Select (M) • Undo (Ctrl+Z)
         </div>
       </section>
 
@@ -202,6 +216,10 @@
             <button id="btn-copy-prompt" class="btn btn-accent" type="button" disabled>
               Copy Selected Context for Agent
             </button>
+            <div class="agent-sub-cta-row">
+              <button id="btn-copy-svg" class="btn btn-subtle" type="button" disabled title="Export selected node/icon as clean vector SVG">Copy SVG</button>
+              <button id="btn-copy-tokens-css" class="btn btn-subtle" type="button" disabled title="Copy CSS custom properties for tokens &amp; variables">Copy Tokens CSS</button>
+            </div>
           </div>
         </div>
 

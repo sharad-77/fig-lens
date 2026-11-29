@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { SceneGraph } from '@open-pencil/scene-graph';
 import { loadFigDataDecompressor } from '@open-pencil/kiwi/fig/container';
 import { parseFigBuffer, materializeDocument } from '@open-pencil/fig';
 import { decodeWhole } from '@open-pencil/kiwi/schema-runtime';
 import { sceneNodeToJSX } from '@open-pencil/design-jsx';
-import { headlessRenderNodes } from '@open-pencil/core/io/formats/raster';
+import {
+  headlessRenderNodes,
+  withHeadlessExport,
+  exportBounds,
+} from '@open-pencil/core/io/formats/raster';
+import { renderNodesToSVG } from '@open-pencil/core/io/formats/svg';
+import { prepareGraphFonts, DocumentFontUses, fontManager } from '@open-pencil/core/text';
 
 import {
   INDEX_SCHEMA_VERSION,
@@ -24,6 +31,13 @@ import {
 } from './cache.js';
 
 import { RustCoreBridge } from './rust-bridge.js';
+import { LiveEditStore, graftSubtreeToGraph, collectSubtreeSourceIds } from './live-edits.js';
+import {
+  initializeFigLensFonts,
+  applyMissingFontRenderFallbacks,
+  getHostFontCatalogSnapshot,
+  readHostFontBytes,
+} from './font-host.js';
 
 import {
   inspectSceneNode,
@@ -105,6 +119,10 @@ export class FigDocumentService {
     // LRU of materialized pristine AssemblyState (never mutated by Yoga layout pass!)
     this.materializedLru = new Map();
     this.renderInFlight = new Map();
+    this.edits = new LiveEditStore();
+    this.editRenderCache = new Map();
+    this.fontHostInfo = null;
+    this.codeConnectConfig = null;
 
     // Active viewer/MCP selection state
     this.activePageId = null;
@@ -130,10 +148,20 @@ export class FigDocumentService {
 
   buildRenderUrl(screenId, scale = 1) {
     if (!this.docKey || !this.assetBaseUrl || !this.cachePaths) return null;
+    if (this.edits.hasScreenEdits(screenId)) return null;
     const renderPath = getRenderCachePath(this.cachePaths, screenId, scale);
     if (!fs.existsSync(renderPath)) return null;
     const fileName = path.basename(renderPath);
     return `${this.assetBaseUrl}/renders/${encodeURIComponent(this.docKey)}/${encodeURIComponent(fileName)}`;
+  }
+
+  buildBestCachedRender(screenId) {
+    if (this.edits.hasScreenEdits(screenId)) return null;
+    for (const scale of [2, 1, 0.5, 0.25]) {
+      const url = this.buildRenderUrl(screenId, scale);
+      if (url) return { renderUrl: url, renderedScale: scale };
+    }
+    return null;
   }
 
   async ensureDecompressor() {
@@ -141,6 +169,52 @@ export class FigDocumentService {
       await loadFigDataDecompressor();
       this.decompressorReady = true;
     }
+  }
+
+  async ensureFontsReady() {
+    if (!this.fontHostInfo) {
+      this.fontHostInfo = await initializeFigLensFonts(this.cacheRoot);
+    }
+    return this.fontHostInfo;
+  }
+
+  async prepareRenderGraphWithFonts(renderGraph, rootGraphId) {
+    await this.ensureFontsReady();
+    try {
+      await prepareGraphFonts(renderGraph, [rootGraphId]);
+    } catch {
+      // Never block render if remote font provider fails
+    }
+    return applyMissingFontRenderFallbacks(renderGraph, rootGraphId);
+  }
+
+  async loadCodeConnectConfig() {
+    if (this.codeConnectConfig !== null) return this.codeConnectConfig;
+    const candidates = [];
+    if (this.filePath) {
+      const dir = path.dirname(this.filePath);
+      candidates.push(path.join(dir, 'figlens.config.json'), path.join(dir, '.figlens.json'));
+    }
+    candidates.push(path.join(process.cwd(), 'figlens.config.json'), path.join(process.cwd(), '.figlens.json'));
+    for (const p of candidates) {
+      const parsed = await readJsonIfExists(p);
+      if (parsed && typeof parsed === 'object') {
+        this.codeConnectConfig = parsed;
+        return parsed;
+      }
+    }
+    this.codeConnectConfig = {};
+    return this.codeConnectConfig;
+  }
+
+  matchCodeConnect(config, node) {
+    const map = config?.components;
+    if (!map || !node) return null;
+    if (map[node.id]) return map[node.id];
+    if (map[node.name]) return map[node.name];
+    const baseName = String(node.name || '').split('/')[0]?.trim();
+    if (baseName && map[baseName]) return map[baseName];
+    return null;
   }
 
   async getEngineMemory() {
@@ -334,6 +408,9 @@ export class FigDocumentService {
     this.archiveLoadPromise = null;
     this.materializedLru.clear();
     this.renderInFlight.clear();
+    this.edits.reset();
+    this.editRenderCache.clear();
+    this.codeConnectConfig = null;
     this.activePageId = null;
     this.selectedScreenId = null;
     this.selectedNodeIds = [];
@@ -652,6 +729,10 @@ export class FigDocumentService {
         this.screenMetaById.set(screen.id, screen);
       }
     }
+    for (const screen of this.edits.createdScreens.values()) {
+      this.screenIdSet.add(screen.id);
+      this.screenMetaById.set(screen.id, screen);
+    }
   }
 
   async initializeDefaultSelectionAsync() {
@@ -700,14 +781,20 @@ export class FigDocumentService {
       activePageId: this.activePageId,
       selectedScreenId: this.selectedScreenId,
       selectedNodeIds: this.selectedNodeIds,
-      pages: (this.summary?.pages || []).map((p) => ({
-        id: p.id,
-        name: p.name,
-        internalOnly: p.internalOnly,
-        nodeCount: p.nodeCount,
-        screenCount: p.screenCount,
-        bounds: p.bounds || null,
-      })),
+      canUndo: this.edits.canUndo(),
+      canRedo: this.edits.canRedo(),
+      editVersion: this.edits.version,
+      pages: (this.summary?.pages || []).map((p) => {
+        const extraScreens = [...this.edits.createdScreens.values()].filter((s) => s.pageId === p.id);
+        return {
+          id: p.id,
+          name: p.name,
+          internalOnly: p.internalOnly,
+          nodeCount: p.nodeCount + extraScreens.length,
+          screenCount: p.screenCount + extraScreens.length,
+          bounds: p.bounds || null,
+        };
+      }),
     };
   }
 
@@ -715,15 +802,18 @@ export class FigDocumentService {
     if (!this.summary) return [];
     return this.summary.pages
       .filter((p) => includeInternal || !p.internalOnly)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        internalOnly: p.internalOnly,
-        nodeCount: p.nodeCount,
-        screenCount: p.screenCount,
-        bounds: p.bounds || null,
-        sections: p.sections,
-      }));
+      .map((p) => {
+        const extraScreens = [...this.edits.createdScreens.values()].filter((s) => s.pageId === p.id);
+        return {
+          id: p.id,
+          name: p.name,
+          internalOnly: p.internalOnly,
+          nodeCount: p.nodeCount + extraScreens.length,
+          screenCount: p.screenCount + extraScreens.length,
+          bounds: p.bounds || null,
+          sections: p.sections,
+        };
+      });
   }
 
   /**
@@ -739,21 +829,45 @@ export class FigDocumentService {
 
     this.activePageId = page.id;
 
+    const created = [...this.edits.createdScreens.values()].filter((s) => s.pageId === page.id);
+    const allScreens = [...(page.screens || []), ...created].map((s) => {
+      const cached = this.buildBestCachedRender(s.id);
+      return {
+        ...s,
+        renderUrl: cached?.renderUrl || null,
+        renderedScale: cached?.renderedScale || 0,
+        editVersion: this.edits.getScreenEditVersion(s.id),
+      };
+    });
+
+    let bounds = page.bounds ? { ...page.bounds } : null;
+    for (const s of created) {
+      if (!bounds) {
+        bounds = { minX: s.x, minY: s.y, maxX: s.x + s.width, maxY: s.y + s.height, width: s.width, height: s.height };
+      } else {
+        bounds.minX = Math.min(bounds.minX, s.x);
+        bounds.minY = Math.min(bounds.minY, s.y);
+        bounds.maxX = Math.max(bounds.maxX, s.x + s.width);
+        bounds.maxY = Math.max(bounds.maxY, s.y + s.height);
+        bounds.width = Math.round((bounds.maxX - bounds.minX) * 100) / 100;
+        bounds.height = Math.round((bounds.maxY - bounds.minY) * 100) / 100;
+      }
+    }
+
     return {
       docKey: this.docKey,
       page: {
         id: page.id,
         name: page.name,
         internalOnly: page.internalOnly,
-        nodeCount: page.nodeCount,
-        screenCount: page.screenCount,
-        bounds: page.bounds || null,
+        nodeCount: page.nodeCount + created.length,
+        screenCount: page.screenCount + created.length,
+        bounds,
       },
       sections: page.sections || [],
-      screens: (page.screens || []).map((s) => ({
-        ...s,
-        renderUrl: this.buildRenderUrl(s.id, 1),
-      })),
+      screens: allScreens,
+      canUndo: this.edits.canUndo(),
+      canRedo: this.edits.canRedo(),
     };
   }
 
@@ -766,7 +880,8 @@ export class FigDocumentService {
     const q = String(query || '').trim().toLowerCase();
     const collected = [];
     for (const p of pages) {
-      for (const s of p.screens) {
+      const created = [...this.edits.createdScreens.values()].filter((s) => s.pageId === p.id);
+      for (const s of [...p.screens, ...created]) {
         if (q) {
           const hay = `${s.name} ${s.sectionName || ''} ${s.id}`.toLowerCase();
           if (!hay.includes(q)) continue;
@@ -779,10 +894,15 @@ export class FigDocumentService {
     const maxCount = Math.min(2000, Math.max(1, Number(limit) || 200));
     return {
       total: collected.length,
-      screens: collected.slice(start, start + maxCount).map((s) => ({
-        ...s,
-        renderUrl: this.buildRenderUrl(s.id, 1),
-      })),
+      screens: collected.slice(start, start + maxCount).map((s) => {
+        const cached = this.buildBestCachedRender(s.id);
+        return {
+          ...s,
+          renderUrl: cached?.renderUrl || null,
+          renderedScale: cached?.renderedScale || 0,
+          editVersion: this.edits.getScreenEditVersion(s.id),
+        };
+      }),
     };
   }
 
@@ -819,7 +939,7 @@ export class FigDocumentService {
     return topCandidate || nodeId;
   }
 
-  async resolveLocationForNode(nodeId) {
+  async resolveArchiveLocationForNode(nodeId) {
     if (this.screenMetaById.has(nodeId)) {
       const m = this.screenMetaById.get(nodeId);
       return { screenId: m.id, pageId: m.pageId };
@@ -833,7 +953,43 @@ export class FigDocumentService {
     return { screenId, pageId };
   }
 
+  async resolveLocationForNode(nodeId) {
+    const movedOverride = this.edits.nodeScreenOverride.get(nodeId);
+    if (movedOverride) {
+      const m = this.screenMetaById.get(movedOverride);
+      return { screenId: movedOverride, pageId: m?.pageId || this.activePageId };
+    }
+    return this.resolveArchiveLocationForNode(nodeId);
+  }
+
+  buildGraphBreadcrumbs(graph, graphNodeId) {
+    const chain = [];
+    let cur = graphNodeId;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const n = graph.getNode(cur);
+      if (!n || n.type === 'DOCUMENT') break;
+      chain.push({ id: sourceIdOf(graph, cur), name: n.name, type: n.type });
+      cur = n.parentId;
+    }
+    return chain.reverse();
+  }
+
   async getNodeBreadcrumbsAsync(nodeId) {
+    const overrideScreenId = this.edits.nodeScreenOverride.get(nodeId) || (this.edits.isCreatedScreen(nodeId) ? nodeId : null);
+    const targetScreenId = overrideScreenId || (this.edits.hasScreenEdits(nodeId) ? nodeId : null);
+    if (targetScreenId) {
+      try {
+        const entry = await this.materializeTarget(targetScreenId);
+        const gid = entry.state.sources.get(nodeId) || nodeId;
+        if (entry.state.graph.getNode(gid)) {
+          return this.buildGraphBreadcrumbs(entry.state.graph, gid);
+        }
+      } catch {
+        // Fallback below
+      }
+    }
     if (this.useRust) {
       const info = await this.rust.call('get_breadcrumbs', { nodeId });
       return info.breadcrumbs || [];
@@ -857,11 +1013,66 @@ export class FigDocumentService {
 
   async getPageTree({ rootId = null, pageId = null, depth = 2, maxChildren = 120 } = {}) {
     if (!this.summary) return null;
+    const maxDepth = Math.min(8, Math.max(0, Number(depth) || 2));
+    const overrideScreenId = rootId
+      ? this.edits.nodeScreenOverride.get(rootId) || (this.edits.createdScreens.has(rootId) ? rootId : null)
+      : null;
+
+    if (overrideScreenId || (rootId && this.edits.hasScreenEdits(rootId))) {
+      const sid = overrideScreenId || rootId;
+      const entry = await this.materializeTarget(sid);
+      const graph = entry.state.graph;
+      const startGid = entry.state.sources.get(rootId) || rootId;
+      const buildGraphTree = (gid, level) => {
+        const node = graph.getNode(gid);
+        if (!node) return null;
+        const cids = node.childIds || [];
+        const srcId = sourceIdOf(graph, gid);
+        const out = {
+          id: srcId,
+          name: node.name,
+          type: node.type,
+          visible: node.visible !== false,
+          width: Math.round(node.width * 100) / 100,
+          height: Math.round(node.height * 100) / 100,
+          x: Math.round(node.x * 100) / 100,
+          y: Math.round(node.y * 100) / 100,
+          childCount: cids.length,
+          isScreen: this.screenIdSet.has(srcId),
+        };
+        if (node.type === 'TEXT' && node.text) out.text = node.text.slice(0, 140);
+        if (level < maxDepth && cids.length > 0) {
+          out.children = cids.slice(0, maxChildren).map((cid) => buildGraphTree(cid, level + 1)).filter(Boolean);
+        }
+        return out;
+      };
+      return buildGraphTree(startGid, 0);
+    }
+
     if (this.useRust) {
-      return this.rust.call('get_page_tree', { rootId, pageId: pageId || this.activePageId, depth, maxChildren });
+      const tree = await this.rust.call('get_page_tree', { rootId, pageId: pageId || this.activePageId, depth, maxChildren });
+      const targetPageId = pageId || this.activePageId;
+      if (tree && (!rootId || rootId === targetPageId) && Array.isArray(tree.children)) {
+        for (const sc of this.edits.createdScreens.values()) {
+          if (sc.pageId === targetPageId) {
+            tree.children.push({
+              id: sc.id,
+              name: sc.name,
+              type: sc.type,
+              visible: true,
+              width: sc.width,
+              height: sc.height,
+              x: sc.x,
+              y: sc.y,
+              childCount: 0,
+              isScreen: true,
+            });
+          }
+        }
+      }
+      return tree;
     }
     const startId = rootId || pageId || this.activePageId || this.summary.pages[0]?.id;
-    const maxDepth = Math.min(8, Math.max(0, Number(depth) || 2));
 
     const buildNode = (id, level) => {
       const node = this.nodesById[id];
@@ -897,14 +1108,52 @@ export class FigDocumentService {
 
   async findNodes({ query = '', type = null, pageId = null, rootId = null, includeHidden = false, limit = 50 } = {}) {
     if (!this.summary) return [];
-    if (this.useRust) {
-      return this.rust.call('find_nodes', { query, type, pageId, rootId, includeHidden, limit });
-    }
-
     const q = String(query || '').trim().toLowerCase();
     const typeFilter = type ? String(type).toUpperCase() : null;
     const maxResults = Math.min(200, Math.max(1, Number(limit) || 50));
-    const results = [];
+    const extraMatches = [];
+
+    for (const sc of this.edits.createdScreens.values()) {
+      if (pageId && sc.pageId !== pageId) continue;
+      if (rootId && sc.id !== rootId) continue;
+      const matchesType = !typeFilter || sc.type === typeFilter;
+      const matchesQuery = !q || sc.id.toLowerCase() === q || sc.name.toLowerCase().includes(q);
+      if (matchesType && matchesQuery) {
+        extraMatches.push({
+          id: sc.id,
+          name: sc.name,
+          type: sc.type,
+          width: sc.width,
+          height: sc.height,
+          screenId: sc.id,
+          screenName: sc.name,
+          pageId: sc.pageId,
+          pageName: sc.pageName,
+        });
+      }
+    }
+
+    if (this.useRust) {
+      if (rootId && this.edits.createdScreens.has(rootId)) {
+        return extraMatches.slice(0, maxResults);
+      }
+      const rustMatches = await this.rust.call('find_nodes', { query, type, pageId, rootId, includeHidden, limit });
+      const remapped = rustMatches.map((m) => {
+        const overrideSid = this.edits.nodeScreenOverride.get(m.id);
+        if (!overrideSid) return m;
+        const sm = this.screenMetaById.get(overrideSid);
+        return {
+          ...m,
+          screenId: overrideSid,
+          screenName: sm?.name || m.screenName,
+          pageId: sm?.pageId || m.pageId,
+          pageName: sm?.pageName || m.pageName,
+        };
+      });
+      return [...extraMatches, ...remapped].slice(0, maxResults);
+    }
+
+    const results = [...extraMatches].slice(0, maxResults);
 
     const visitId = (id) => {
       if (results.length >= maxResults) return;
@@ -1014,10 +1263,9 @@ export class FigDocumentService {
   }
 
   /**
-   * Collect minimal Kiwi NodeChange dependency closure and materialize a fresh SceneGraph.
-   * Returned object holds no closure references to raw blobs once consumed.
+   * Collect minimal Kiwi NodeChange dependency closure and materialize a raw untouched SceneGraph.
    */
-  async materializeFreshCopy(targetNodeId) {
+  async materializeRawCopy(targetNodeId) {
     let subset;
     let blobs;
 
@@ -1135,6 +1383,127 @@ export class FigDocumentService {
       subsetCount: subset.length,
       builtAt: Date.now(),
     };
+  }
+
+  async applyLiveEditsToMaterialized(screenId, entry) {
+    if (this.edits.movedNodes.size === 0) return entry;
+    const { leaving, arriving, localMoves } = this.edits.getMovesForScreen(screenId);
+    if (!leaving.length && !arriving.length && !localMoves.length) return entry;
+
+    const graph = entry.state.graph;
+    const sources = entry.state.sources;
+    const rootGid = sources.get(screenId) || screenId;
+
+    const removeSourceSubtree = (sourceId) => {
+      const gid = sources.get(sourceId);
+      if (!gid || !graph.getNode(gid)) return;
+      for (const sid of collectSubtreeSourceIds(graph, gid)) {
+        sources.delete(sid);
+      }
+      graph.deleteNode(gid);
+    };
+
+    for (const m of leaving) {
+      removeSourceSubtree(m.nodeId);
+    }
+
+    const rawCache = new Map();
+    const combinedTargetMoves = [...arriving, ...localMoves].sort((a, b) => a.order - b.order);
+
+    for (const m of combinedTargetMoves) {
+      let gid = sources.get(m.nodeId);
+      const dstParentGid = sources.get(m.targetParentId) || rootGid;
+      if (!dstParentGid || !graph.getNode(dstParentGid)) continue;
+
+      if (!gid && m.originScreenId !== screenId) {
+        let raw = rawCache.get(m.originScreenId);
+        if (!raw) {
+          raw = await this.materializeRawCopy(m.originScreenId);
+          rawCache.set(m.originScreenId, raw);
+        }
+        const srcRootGid = raw.state.sources.get(m.nodeId) || m.nodeId;
+        if (raw.state.graph.getNode(srcRootGid)) {
+          const { root, graftedSourceIds } = graftSubtreeToGraph(
+            raw.state.graph,
+            srcRootGid,
+            graph,
+            dstParentGid,
+            sources,
+            { x: m.x, y: m.y }
+          );
+          gid = root?.id || null;
+          entry.subsetCount += graftedSourceIds.length;
+          // Prune any grafted descendant that was subsequently moved away to another screen or handled earlier
+          for (const gSid of graftedSourceIds) {
+            if (gSid === m.nodeId) continue;
+            const descMove = this.edits.movedNodes.get(gSid);
+            if (descMove && (descMove.targetScreenId !== screenId || descMove.order < m.order)) {
+              removeSourceSubtree(gSid);
+            }
+          }
+          continue;
+        }
+      }
+
+      if (!gid) continue;
+      const node = graph.getNode(gid);
+      if (!node || gid === dstParentGid || graph.isDescendant(dstParentGid, gid)) continue;
+
+      if (node.parentId !== dstParentGid) {
+        const oldParent = node.parentId ? graph.getNode(node.parentId) : null;
+        if (oldParent) {
+          oldParent.childIds = oldParent.childIds.filter((cid) => cid !== gid);
+        }
+        const newParent = graph.getNode(dstParentGid);
+        if (newParent && !newParent.childIds.includes(gid)) {
+          newParent.childIds.push(gid);
+        }
+        node.parentId = dstParentGid;
+      }
+      graph.updateNode(gid, { x: m.x, y: m.y });
+    }
+
+    graph.clearAbsPosCache();
+    return entry;
+  }
+
+  /**
+   * Collect minimal Kiwi NodeChange dependency closure (plus any live edits) and materialize a fresh SceneGraph.
+   * Returned object holds no closure references to raw blobs once consumed.
+   */
+  async materializeFreshCopy(targetNodeId) {
+    const createdScreen = this.edits.createdScreens.get(targetNodeId);
+    if (createdScreen) {
+      const graph = new SceneGraph();
+      const [page] = graph.getPages();
+      const screenNode = graph.createNodeWithId(createdScreen.id, 'FRAME', page.id, {
+        name: createdScreen.name,
+        x: createdScreen.x,
+        y: createdScreen.y,
+        width: createdScreen.width,
+        height: createdScreen.height,
+        fills: structuredClone(createdScreen.fills),
+        strokes: structuredClone(createdScreen.strokes),
+        clipsContent: true,
+      });
+      const sources = new Map([
+        [page.id, page.id],
+        [createdScreen.id, screenNode.id],
+      ]);
+      const result = {
+        targetNodeId,
+        state: { graph, sources },
+        subsetCount: 1,
+        builtAt: Date.now(),
+      };
+      return this.applyLiveEditsToMaterialized(targetNodeId, result);
+    }
+
+    const result = await this.materializeRawCopy(targetNodeId);
+    if (this.screenIdSet.has(targetNodeId)) {
+      await this.applyLiveEditsToMaterialized(targetNodeId, result);
+    }
+    return result;
   }
 
   /**
@@ -1269,16 +1638,82 @@ export class FigDocumentService {
   }
 
   /**
-   * Render PNG preview + calibrated interactive hit-box map for a screen/frame, cached to disk.
+   * Render PNG preview + calibrated interactive hit-box map for a screen/frame, cached to disk
+   * (or in-memory when live-edited so the immutable `.fig` disk cache stays untouched).
    */
   async getScreenBundle(screenId, { scale = 1, force = false } = {}) {
-    const key = `${screenId}@${scale}`;
+    const normScale = Math.max(0.1, Math.min(8, Math.round((Number(scale) || 1) * 100) / 100));
+    const editVer = this.edits.getScreenEditVersion(screenId);
+    const hasEdits = this.edits.hasScreenEdits(screenId);
+    const key = `${screenId}@v${editVer}@${normScale}`;
+
     if (!force && this.renderInFlight.has(key)) {
       return this.renderInFlight.get(key);
     }
 
     const run = (async () => {
-      const renderPath = this.cachePaths ? getRenderCachePath(this.cachePaths, screenId, scale) : null;
+      if (hasEdits) {
+        const memCached = !force ? this.editRenderCache.get(key) : null;
+        if (memCached) {
+          return {
+            ...memCached.detail,
+            pngPath: null,
+            pngBuffer: Buffer.from(memCached.pngBytes),
+            scale: normScale,
+            editVersion: editVer,
+            fromCache: true,
+          };
+        }
+
+        const entry = await this.materializeTarget(screenId);
+        const graphNodeId = entry.state.sources.get(screenId) || screenId;
+        const pristineGraph = entry.state.graph;
+        const node = pristineGraph.getNode(graphNodeId);
+        if (!node) throw new Error(`Screen "${screenId}" did not materialize into SceneGraph.`);
+
+        const hitBoxes = this.buildScreenHitBoxes(pristineGraph, graphNodeId);
+
+        const renderEntry = await this.materializeFreshCopy(screenId);
+        const rGraphNodeId = renderEntry.state.sources.get(screenId) || screenId;
+        const rPageId = renderEntry.state.graph.pageOf(rGraphNodeId);
+        await this.prepareRenderGraphWithFonts(renderEntry.state.graph, rGraphNodeId);
+        const pngBytes = await headlessRenderNodes(renderEntry.state.graph, rPageId, [rGraphNodeId], {
+          format: 'PNG',
+          scale: normScale,
+        });
+        if (!pngBytes || pngBytes.byteLength === 0) {
+          throw new Error(`CanvasKit returned empty PNG for "${screenId}".`);
+        }
+
+        const detail = {
+          hitBoxVersion: 2,
+          screenId,
+          name: node.name,
+          type: node.type,
+          width: Math.round(node.width * 100) / 100,
+          height: Math.round(node.height * 100) / 100,
+          subsetNodes: entry.subsetCount,
+          hitBoxes,
+          editVersion: editVer,
+          generatedAt: new Date().toISOString(),
+        };
+
+        if (this.editRenderCache.size >= 24) {
+          const oldest = this.editRenderCache.keys().next().value;
+          this.editRenderCache.delete(oldest);
+        }
+        this.editRenderCache.set(key, { detail, pngBytes });
+
+        return {
+          ...detail,
+          pngPath: null,
+          pngBuffer: Buffer.from(pngBytes),
+          scale: normScale,
+          fromCache: false,
+        };
+      }
+
+      const renderPath = this.cachePaths ? getRenderCachePath(this.cachePaths, screenId, normScale) : null;
       const detailPath = this.cachePaths ? getScreenDetailCachePath(this.cachePaths, screenId) : null;
 
       if (!force && renderPath && detailPath && fs.existsSync(renderPath) && fs.existsSync(detailPath)) {
@@ -1287,7 +1722,8 @@ export class FigDocumentService {
           return {
             ...detail,
             pngPath: renderPath,
-            scale,
+            scale: normScale,
+            editVersion: 0,
             fromCache: true,
           };
         }
@@ -1311,9 +1747,10 @@ export class FigDocumentService {
         const renderEntry = await this.materializeFreshCopy(screenId);
         const rGraphNodeId = renderEntry.state.sources.get(screenId) || screenId;
         const rPageId = renderEntry.state.graph.pageOf(rGraphNodeId);
+        await this.prepareRenderGraphWithFonts(renderEntry.state.graph, rGraphNodeId);
         pngBytes = await headlessRenderNodes(renderEntry.state.graph, rPageId, [rGraphNodeId], {
           format: 'PNG',
-          scale,
+          scale: normScale,
         });
         if (!pngBytes || pngBytes.byteLength === 0) {
           throw new Error(`CanvasKit returned empty PNG for "${screenId}".`);
@@ -1333,6 +1770,7 @@ export class FigDocumentService {
         height: Math.round(node.height * 100) / 100,
         subsetNodes: entry.subsetCount,
         hitBoxes,
+        editVersion: 0,
         generatedAt: new Date().toISOString(),
       };
 
@@ -1344,7 +1782,7 @@ export class FigDocumentService {
         ...detail,
         pngPath: renderPath,
         pngBuffer: renderPath ? null : Buffer.from(pngBytes),
-        scale,
+        scale: normScale,
         fromCache: false,
       };
     })().finally(() => {
@@ -1356,13 +1794,297 @@ export class FigDocumentService {
   }
 
   /**
+   * Render a crisp high-DPI viewport crop of a screen at arbitrary zoom (e.g. 400%-1600%)
+   * without exceeding CanvasKit's 8192x8192 surface limit.
+   */
+  async getScreenRegionRender(screenId, { rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0, scale = 4 } = {}) {
+    if (!screenId) throw new Error('screenId is required');
+    const renderEntry = await this.materializeFreshCopy(screenId);
+    const renderGraph = renderEntry.state.graph;
+    const rGraphNodeId = renderEntry.state.sources.get(screenId) || screenId;
+    const rNode = renderGraph.getNode(rGraphNodeId);
+    if (!rNode) throw new Error(`Screen "${screenId}" not found.`);
+    const rPageId = renderGraph.pageOf(rGraphNodeId);
+
+    const bounds = exportBounds(renderGraph, [rGraphNodeId]) || {
+      minX: 0,
+      minY: 0,
+      maxX: Math.max(1, rNode.width),
+      maxY: Math.max(1, rNode.height),
+    };
+    const bw = Math.max(1, bounds.maxX - bounds.minX);
+    const bh = Math.max(1, bounds.maxY - bounds.minY);
+    const tileW = Math.max(1, rNode.width);
+    const tileH = Math.max(1, rNode.height);
+
+    const cRx0 = Math.max(0, Math.min(tileW, Number(rx0) || 0));
+    const cRy0 = Math.max(0, Math.min(tileH, Number(ry0) || 0));
+    const cRx1 = Math.max(cRx0 + 1, Math.min(tileW, Number(rx1) || tileW));
+    const cRy1 = Math.max(cRy0 + 1, Math.min(tileH, Number(ry1) || tileH));
+
+    const worldMinX = bounds.minX + (cRx0 / tileW) * bw;
+    const worldMinY = bounds.minY + (cRy0 / tileH) * bh;
+    const worldMaxX = bounds.minX + (cRx1 / tileW) * bw;
+    const worldMaxY = bounds.minY + (cRy1 / tileH) * bh;
+    const regionW = Math.max(1, worldMaxX - worldMinX);
+    const regionH = Math.max(1, worldMaxY - worldMinY);
+
+    let effScale = Math.max(1, Math.min(16, Number(scale) || 4));
+    const maxAllowedByArea = Math.sqrt(16_000_000 / (regionW * regionH));
+    const maxAllowedBySide = 4096 / Math.max(regionW, regionH);
+    effScale = Math.max(1, Math.min(effScale, maxAllowedByArea, maxAllowedBySide));
+
+    const pixelW = Math.max(1, Math.round(regionW * effScale));
+    const pixelH = Math.max(1, Math.round(regionH * effScale));
+
+    const rPage = renderGraph.getNode(rPageId);
+    if (rPage) {
+      if (rNode.parentId !== rPageId) {
+        const abs = renderGraph.getAbsoluteBounds(rGraphNodeId);
+        const oldParent = rNode.parentId ? renderGraph.getNode(rNode.parentId) : null;
+        if (oldParent) oldParent.childIds = oldParent.childIds.filter((c) => c !== rGraphNodeId);
+        rNode.parentId = rPageId;
+        rNode.x = abs.x;
+        rNode.y = abs.y;
+      }
+      rPage.childIds = [rGraphNodeId];
+      renderGraph.clearAbsPosCache();
+    }
+
+    await this.prepareRenderGraphWithFonts(renderGraph, rGraphNodeId);
+
+    const pngBytes = await withHeadlessExport(async (renderer, ck) => {
+      await renderer.prepareForExport(renderGraph, rPageId, [rGraphNodeId]);
+      const pixels = ck.Malloc(Uint8Array, pixelW * pixelH * 4);
+      const surface = ck.MakeRasterDirectSurface(
+        {
+          alphaType: ck.AlphaType.Premul,
+          colorType: ck.ColorType.RGBA_8888,
+          colorSpace: ck.ColorSpace.SRGB,
+          width: pixelW,
+          height: pixelH,
+        },
+        pixels,
+        pixelW * 4
+      );
+      if (!surface) {
+        ck.Free(pixels);
+        return null;
+      }
+      try {
+        const canvas = surface.getCanvas();
+        canvas.clear(ck.TRANSPARENT);
+        canvas.scale(effScale, effScale);
+        canvas.translate(-worldMinX, -worldMinY);
+        renderer.renderSceneToCanvas(canvas, renderGraph, rPageId);
+        surface.flush();
+        const image = surface.makeImageSnapshot();
+        const encoded = image.encodeToBytes(ck.ImageFormat.PNG, 100);
+        image.delete();
+        return encoded ? new Uint8Array(encoded) : null;
+      } finally {
+        surface.dispose();
+        ck.Free(pixels);
+      }
+    });
+
+    if (!pngBytes || pngBytes.byteLength === 0) {
+      throw new Error(`CanvasKit returned empty region PNG for "${screenId}".`);
+    }
+
+    return {
+      screenId,
+      rx0: cRx0,
+      ry0: cRy0,
+      rx1: cRx1,
+      ry1: cRy1,
+      scale: effScale,
+      editVersion: this.edits.getScreenEditVersion(screenId),
+      mimeType: 'image/png',
+      base64: Buffer.from(pngBytes).toString('base64'),
+    };
+  }
+
+  invalidateScreens(screenIds = []) {
+    for (const sid of screenIds) {
+      if (!sid) continue;
+      this.materializedLru.delete(sid);
+      for (const k of this.editRenderCache.keys()) {
+        if (k.startsWith(`${sid}@`)) this.editRenderCache.delete(k);
+      }
+    }
+  }
+
+  /**
+   * Draw / create a new editable Screen (FRAME) on the active page.
+   */
+  async createScreen({ pageId = null, name = null, x = 0, y = 0, width = 390, height = 844 } = {}) {
+    if (!this.summary) throw new Error('No document is currently loaded.');
+    const targetPageId = pageId || this.activePageId || this.summary.pages[0]?.id;
+    const page = this.summary.pages.find((p) => p.id === targetPageId);
+    if (!page) throw new Error(`Page "${targetPageId}" not found.`);
+
+    const screen = this.edits.createScreen({
+      pageId: page.id,
+      pageName: page.name,
+      name,
+      x,
+      y,
+      width,
+      height,
+    });
+    this.rebuildScreenLookup();
+    const selection = await this.selectNodes({ nodeIds: [screen.id], screenId: screen.id, pageId: page.id });
+    return {
+      screen,
+      pageCanvas: this.getPageCanvasData({ pageId: page.id }),
+      selection,
+      canUndo: this.edits.canUndo(),
+      canRedo: this.edits.canRedo(),
+    };
+  }
+
+  /**
+   * Move and/or reparent a component node inside the same screen or across screens/containers.
+   */
+  async moveNode({ nodeId, targetParentId = null, targetScreenId = null, x = 0, y = 0 } = {}) {
+    if (!this.summary) throw new Error('No document is currently loaded.');
+    if (!nodeId) throw new Error('nodeId is required.');
+
+    const loc = await this.resolveLocationForNode(nodeId);
+    const fromScreenId = loc.screenId || nodeId;
+    if (this.screenIdSet.has(nodeId)) {
+      throw new Error('Top-level screens cannot be reparented into another screen; drag a child component instead.');
+    }
+
+    const fromEntry = await this.materializeTarget(fromScreenId);
+    const fromGid = fromEntry.state.sources.get(nodeId) || nodeId;
+    const fromNode = fromEntry.state.graph.getNode(fromGid);
+    if (!fromNode) throw new Error(`Node "${nodeId}" could not be found in "${fromScreenId}".`);
+
+    const resolvedTargetScreenId = targetScreenId || (targetParentId ? (await this.resolveLocationForNode(targetParentId)).screenId : fromScreenId);
+    const resolvedTargetParentId = targetParentId || resolvedTargetScreenId;
+    if (resolvedTargetParentId === nodeId) {
+      throw new Error('Cannot drop a component into itself.');
+    }
+
+    const subtreeIds = collectSubtreeSourceIds(fromEntry.state.graph, fromGid);
+    if (subtreeIds.includes(resolvedTargetParentId)) {
+      throw new Error('Cannot drop a component into one of its own descendants.');
+    }
+
+    const existingMove = this.edits.movedNodes.get(nodeId);
+    let originScreenId = existingMove?.originScreenId || null;
+    if (!originScreenId) {
+      const archiveLoc = await this.resolveArchiveLocationForNode(nodeId);
+      originScreenId = archiveLoc.screenId || fromScreenId;
+    }
+
+    const { affectedScreenIds } = this.edits.recordMove({
+      nodeId,
+      originScreenId,
+      fromScreenId,
+      targetScreenId: resolvedTargetScreenId,
+      targetParentId: resolvedTargetParentId,
+      x,
+      y,
+      subtreeIds,
+      label: fromScreenId === resolvedTargetScreenId ? `Move ${fromNode.name}` : `Move ${fromNode.name} across screens`,
+    });
+
+    this.invalidateScreens(affectedScreenIds);
+    const selection = await this.selectNodes({
+      nodeIds: [nodeId],
+      screenId: resolvedTargetScreenId,
+      pageId: this.screenMetaById.get(resolvedTargetScreenId)?.pageId || this.activePageId,
+    });
+
+    return {
+      moved: true,
+      nodeId,
+      fromScreenId,
+      targetScreenId: resolvedTargetScreenId,
+      targetParentId: resolvedTargetParentId,
+      x: Math.round(Number(x) * 100) / 100,
+      y: Math.round(Number(y) * 100) / 100,
+      affectedScreenIds,
+      pageCanvas: this.getPageCanvasData({ pageId: this.activePageId }),
+      selection,
+      canUndo: this.edits.canUndo(),
+      canRedo: this.edits.canRedo(),
+    };
+  }
+
+  pruneStaleSelectionAfterEdit() {
+    if (this.selectedScreenId && !this.screenMetaById.has(this.selectedScreenId)) {
+      let fallback = null;
+      for (const s of this.screenMetaById.values()) {
+        if (!fallback) fallback = s;
+        if (s.pageId === this.activePageId) {
+          fallback = s;
+          break;
+        }
+      }
+      this.selectedScreenId = fallback?.id || null;
+    }
+    this.selectedNodeIds = (this.selectedNodeIds || []).filter((id) => {
+      if (String(id).startsWith('figlens:screen:')) {
+        return this.screenMetaById.has(id);
+      }
+      return true;
+    });
+    if (this.selectedNodeIds.length === 0 && this.selectedScreenId) {
+      this.selectedNodeIds = [this.selectedScreenId];
+    }
+  }
+
+  async undoEdit() {
+    if (!this.summary) throw new Error('No document is currently loaded.');
+    const res = this.edits.undo();
+    if (!res) return { changed: false, canUndo: false, canRedo: this.edits.canRedo() };
+    this.rebuildScreenLookup();
+    this.pruneStaleSelectionAfterEdit();
+    this.invalidateScreens(res.affectedScreenIds);
+    return {
+      changed: true,
+      label: res.label,
+      affectedScreenIds: res.affectedScreenIds,
+      pageCanvas: this.getPageCanvasData({ pageId: this.activePageId }),
+      selection: this.getSelectionSummary(),
+      canUndo: this.edits.canUndo(),
+      canRedo: this.edits.canRedo(),
+    };
+  }
+
+  async redoEdit() {
+    if (!this.summary) throw new Error('No document is currently loaded.');
+    const res = this.edits.redo();
+    if (!res) return { changed: false, canUndo: this.edits.canUndo(), canRedo: false };
+    this.rebuildScreenLookup();
+    this.pruneStaleSelectionAfterEdit();
+    this.invalidateScreens(res.affectedScreenIds);
+    return {
+      changed: true,
+      label: res.label,
+      affectedScreenIds: res.affectedScreenIds,
+      pageCanvas: this.getPageCanvasData({ pageId: this.activePageId }),
+      selection: this.getSelectionSummary(),
+      canUndo: this.edits.canUndo(),
+      canRedo: this.edits.canRedo(),
+    };
+  }
+
+  /**
    * Update active UI/MCP selection state cleanly (supports single or multi-select).
    */
   async selectNodes({ nodeIds = [], screenId = null, pageId = null } = {}) {
     if (!this.summary) throw new Error('No document is currently loaded.');
     const rawIds = Array.isArray(nodeIds) ? nodeIds.filter(Boolean) : [];
+    const touchesEdits =
+      (screenId && this.edits.hasScreenEdits(screenId)) ||
+      rawIds.some((id) => this.edits.createdScreens.has(id) || this.edits.nodeScreenOverride.has(id) || this.edits.hasScreenEdits(id));
 
-    if (this.useRust) {
+    if (this.useRust && !touchesEdits) {
       const res = await this.rust.call('resolve_nodes', {
         nodeIds: rawIds,
         screenId: screenId || null,
@@ -1372,6 +2094,44 @@ export class FigDocumentService {
       this.selectedScreenId = res.screenId || screenId || null;
       this.selectedNodeIds = res.selectedNodeIds || [];
       this.selectedNodesBrief = res.selectedNodes || [];
+      return this.getSelectionSummary();
+    }
+
+    if (touchesEdits) {
+      const primary = rawIds[0] || screenId || null;
+      if (primary) {
+        const loc = await this.resolveLocationForNode(primary);
+        const resolvedScreenId = screenId && this.screenMetaById.has(screenId) ? screenId : loc.screenId;
+        const resolvedPageId = pageId || this.screenMetaById.get(resolvedScreenId)?.pageId || loc.pageId || this.activePageId;
+        this.activePageId = resolvedPageId;
+        this.selectedScreenId = resolvedScreenId;
+        this.selectedNodeIds = rawIds.length > 0 ? rawIds : [resolvedScreenId];
+      } else if (pageId) {
+        this.activePageId = pageId;
+      }
+
+      const briefs = [];
+      for (const id of this.selectedNodeIds) {
+        try {
+          const { entry, graphNodeId } = await this.ensureContextForNode(id);
+          const n = entry.state.graph.getNode(graphNodeId);
+          if (!n) continue;
+          briefs.push({
+            id: sourceIdOf(entry.state.graph, graphNodeId),
+            name: n.name,
+            type: n.type,
+            width: Math.round(n.width * 100) / 100,
+            height: Math.round(n.height * 100) / 100,
+            x: Math.round(n.x * 100) / 100,
+            y: Math.round(n.y * 100) / 100,
+            text: n.type === 'TEXT' ? (n.text || '').slice(0, 140) : undefined,
+            breadcrumbs: this.buildGraphBreadcrumbs(entry.state.graph, graphNodeId),
+          });
+        } catch {
+          // Skip unresolvable
+        }
+      }
+      this.selectedNodesBrief = briefs;
       return this.getSelectionSummary();
     }
 
@@ -1442,6 +2202,9 @@ export class FigDocumentService {
     const inspected = inspectSceneNode(graph, graphNodeId, assetBuilder);
     if (!inspected) throw new Error(`Could not inspect materialized node "${nodeId}".`);
 
+    const ccConfig = await this.loadCodeConnectConfig();
+    const codeConnect = this.matchCodeConnect(ccConfig, inspected);
+
     const payload = {
       fileName: this.meta?.fileName || null,
       docKey: this.docKey,
@@ -1449,6 +2212,7 @@ export class FigDocumentService {
       screenId,
       breadcrumbs: await this.getNodeBreadcrumbsAsync(nodeId),
       node: inspected,
+      ...(codeConnect ? { codeConnect } : {}),
     };
 
     if (includeJsx) {
@@ -1650,6 +2414,7 @@ export class FigDocumentService {
     const rGraphNodeId = renderEntry.state.sources.get(target) || graphNodeId;
     const renderGraph = renderEntry.state.graph;
     const pageId = renderGraph.pageOf(rGraphNodeId);
+    await this.prepareRenderGraphWithFonts(renderGraph, rGraphNodeId);
     const pngBytes = await headlessRenderNodes(renderGraph, pageId, [rGraphNodeId], {
       format: 'PNG',
       scale,
@@ -1666,6 +2431,338 @@ export class FigDocumentService {
       base64: Buffer.from(pngBytes).toString('base64'),
       pngPath: null,
       mimeType: 'image/png',
+    };
+  }
+
+  /**
+   * Export crisp vector SVG markup for any node, icon, or screen.
+   */
+  async getNodeSvg(nodeId = null, { layerIds = true, xmlDeclaration = false } = {}) {
+    const target = nodeId || this.selectedNodeIds[0] || this.selectedScreenId;
+    if (!target) throw new Error('No node specified and nothing selected.');
+    const { entry, graphNodeId } = await this.ensureContextForNode(target);
+    const graph = entry.state.graph;
+    const node = graph.getNode(graphNodeId);
+    if (!node) throw new Error(`Node "${target}" not found in SceneGraph.`);
+    const pageId = graph.pageOf(graphNodeId);
+    const svg = renderNodesToSVG(graph, pageId, [graphNodeId], {
+      layerIds,
+      xmlDeclaration,
+    });
+    if (!svg) {
+      throw new Error(`Could not export SVG for node "${target}".`);
+    }
+    return {
+      nodeId: target,
+      name: node.name,
+      width: Math.round(node.width * 100) / 100,
+      height: Math.round(node.height * 100) / 100,
+      svg,
+    };
+  }
+
+  /**
+   * Export design tokens (JSON or CSS custom properties) for a node subtree + document variables.
+   */
+  async exportTokens({ nodeId = null, format = 'json' } = {}) {
+    const defs = await this.getVariableDefs(nodeId);
+    if (format !== 'css') {
+      return { format: 'json', ...defs };
+    }
+
+    const lines = [':root {'];
+    const slug = (s) =>
+      String(s || 'token')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+
+    for (const v of defs.boundVariables || []) {
+      const firstModeVal = v.valuesByMode ? Object.values(v.valuesByMode)[0] : null;
+      if (firstModeVal && typeof firstModeVal === 'object' && 'r' in firstModeVal) {
+        const r = Math.round((firstModeVal.r ?? 0) * 255);
+        const g = Math.round((firstModeVal.g ?? 0) * 255);
+        const b = Math.round((firstModeVal.b ?? 0) * 255);
+        const a = Number((firstModeVal.a ?? 1).toFixed(3));
+        lines.push(`  --${slug(v.name)}: ${a >= 0.999 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${a})`};`);
+      } else if (typeof firstModeVal === 'number') {
+        lines.push(`  --${slug(v.name)}: ${firstModeVal}px;`);
+      }
+    }
+
+    defs.colors.forEach((c, idx) => {
+      lines.push(`  --palette-${idx + 1}: ${c.hex};`);
+    });
+    defs.spacing.forEach((sp, idx) => {
+      lines.push(`  --space-${idx + 1}: ${sp}px;`);
+    });
+    defs.radii.forEach((rd, idx) => {
+      lines.push(`  --radius-${idx + 1}: ${rd}px;`);
+    });
+    lines.push('}');
+
+    return {
+      format: 'css',
+      nodeId: defs.nodeId,
+      css: lines.join('\n'),
+      counts: {
+        colors: defs.colors.length,
+        spacing: defs.spacing.length,
+        radii: defs.radii.length,
+        typography: defs.typography.length,
+        variables: defs.boundVariables.length,
+      },
+    };
+  }
+
+  /**
+   * List image assets and SVG-exportable vector/icon nodes for a node/screen (or full document manifest).
+   */
+  async getAssets({ nodeId = null, includeBase64 = false } = {}) {
+    if (!this.summary) throw new Error('No document is currently loaded.');
+    const target = nodeId || this.selectedNodeIds[0] || this.selectedScreenId;
+
+    const images = [];
+    const vectors = [];
+
+    if (target) {
+      const { entry, graphNodeId } = await this.ensureContextForNode(target);
+      const graph = entry.state.graph;
+      const seenHashes = new Set();
+      const VECTOR_TYPES = new Set(['VECTOR', 'BOOLEAN_OPERATION', 'STAR', 'POLYGON', 'LINE', 'ELLIPSE']);
+
+      const walk = (gid, depth = 0) => {
+        const n = graph.getNode(gid);
+        if (!n || n.visible === false || depth > 30) return;
+
+        for (const p of [...(n.fills || []), ...(n.strokes || [])]) {
+          const hash = p?.imageHash;
+          if (hash && !seenHashes.has(hash)) {
+            seenHashes.add(hash);
+            const meta = this.imagesManifest?.[hash] || {};
+            images.push({
+              hash,
+              mime: meta.mime || 'image/png',
+              byteLength: meta.byteLength || null,
+              assetUrl: this.buildAssetUrl(hash),
+              nodeId: sourceIdOf(graph, gid),
+              nodeName: n.name,
+            });
+          }
+        }
+
+        if (VECTOR_TYPES.has(n.type) && vectors.length < 80) {
+          vectors.push({
+            id: sourceIdOf(graph, gid),
+            name: n.name,
+            type: n.type,
+            width: Math.round(n.width * 100) / 100,
+            height: Math.round(n.height * 100) / 100,
+          });
+        }
+
+        for (const cid of n.childIds || []) walk(cid, depth + 1);
+      };
+      walk(graphNodeId);
+    } else {
+      for (const [hash, meta] of Object.entries(this.imagesManifest || {})) {
+        images.push({
+          hash,
+          mime: meta.mime || 'image/png',
+          byteLength: meta.byteLength || null,
+          assetUrl: this.buildAssetUrl(hash),
+        });
+      }
+    }
+
+    if (includeBase64) {
+      for (const img of images.slice(0, 12)) {
+        const asset = await this.readAssetFile(this.docKey, img.hash);
+        if (asset) {
+          img.base64 = Buffer.from(asset.data).toString('base64');
+        }
+      }
+    }
+
+    return {
+      nodeId: target || null,
+      totalDocumentImages: Object.keys(this.imagesManifest || {}).length,
+      imagesCount: images.length,
+      images,
+      vectorCandidatesCount: vectors.length,
+      vectorCandidates: vectors,
+    };
+  }
+
+  /**
+   * Inspect font resolution status for a node/screen (local, web, saved glyph outlines, or fallback).
+   */
+  async getFontStatus(nodeId = null) {
+    const target = nodeId || this.selectedNodeIds[0] || this.selectedScreenId;
+    if (!target) throw new Error('No node specified and nothing selected.');
+    const hostInfo = await this.ensureFontsReady();
+    const { entry, graphNodeId } = await this.ensureContextForNode(target);
+    const graph = entry.state.graph;
+
+    try {
+      await prepareGraphFonts(graph, [graphNodeId]);
+    } catch {
+      // Continue with status reporting
+    }
+
+    const uses = new DocumentFontUses(graph, [graphNodeId]);
+    const status = uses.status(fontManager);
+
+    let derivedGlyphTextNodes = 0;
+    let totalTextNodes = 0;
+    const walk = (gid) => {
+      const n = graph.getNode(gid);
+      if (!n) return;
+      if (n.type === 'TEXT') {
+        totalTextNodes += 1;
+        if ((n.derivedTextGlyphs?.length ?? 0) > 0) derivedGlyphTextNodes += 1;
+      }
+      for (const cid of n.childIds || []) walk(cid);
+    };
+    walk(graphNodeId);
+
+    return {
+      nodeId: target,
+      localFamiliesIndexed: hostInfo.localFamiliesCount,
+      customFontDirs: hostInfo.customDirs,
+      totalTextNodes,
+      derivedGlyphTextNodes,
+      faithful: status.faithful,
+      faces: status.faces,
+      issues: status.issues,
+    };
+  }
+
+  async getHostFontCatalog() {
+    await this.ensureFontsReady();
+    return getHostFontCatalogSnapshot();
+  }
+
+  async getHostFontBytes({ family, style = 'Regular' } = {}) {
+    if (!family) return null;
+    await this.ensureFontsReady();
+    const bytes = await readHostFontBytes(family, style);
+    if (!bytes) return null;
+    return {
+      family,
+      style,
+      base64: Buffer.from(bytes).toString('base64'),
+    };
+  }
+
+  /**
+   * Return isolated, font-fallback-prepared SceneGraph payload + hitBoxes for direct
+   * renderer-side WebGL2 CanvasKit rendering.
+   */
+  async getScreenScenePayload(screenId, { includeHitBoxes = true } = {}) {
+    if (!screenId) throw new Error('screenId is required');
+    const entry = await this.materializeFreshCopy(screenId);
+    const renderGraph = entry.state.graph;
+    const rGraphNodeId = entry.state.sources.get(screenId) || screenId;
+    const rNode = renderGraph.getNode(rGraphNodeId);
+    if (!rNode) throw new Error(`Screen "${screenId}" did not materialize into SceneGraph.`);
+    const rPageId = renderGraph.pageOf(rGraphNodeId);
+
+    const abs = renderGraph.getAbsoluteBounds(rGraphNodeId);
+    const originX = abs.x;
+    const originY = abs.y;
+    const width = Math.round(rNode.width * 100) / 100;
+    const height = Math.round(rNode.height * 100) / 100;
+
+    const hitBoxes = includeHitBoxes ? this.buildScreenHitBoxes(renderGraph, rGraphNodeId) : [];
+
+    // Detach nested section screen to page root at its exact page coordinates so SkiaRenderer draws cleanly
+    const rPage = renderGraph.getNode(rPageId);
+    if (rPage) {
+      if (rNode.parentId !== rPageId) {
+        const oldParent = rNode.parentId ? renderGraph.getNode(rNode.parentId) : null;
+        if (oldParent) oldParent.childIds = oldParent.childIds.filter((c) => c !== rGraphNodeId);
+        rNode.parentId = rPageId;
+        rNode.x = originX;
+        rNode.y = originY;
+      }
+      rPage.childIds = [rGraphNodeId];
+      renderGraph.clearAbsPosCache();
+    }
+
+    await this.prepareRenderGraphWithFonts(renderGraph, rGraphNodeId);
+
+    const encodeBinaryValue = (val) => {
+      if (!val || typeof val !== 'object') return val;
+      if (val instanceof Uint8Array || Buffer.isBuffer(val)) {
+        return { __figBin: 'u8', b64: Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('base64') };
+      }
+      if (val instanceof Float32Array) {
+        return { __figBin: 'f32', b64: Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('base64') };
+      }
+      if (val instanceof ArrayBuffer) {
+        return { __figBin: 'u8', b64: Buffer.from(val).toString('base64') };
+      }
+      if (Array.isArray(val)) {
+        let changed = false;
+        const mapped = val.map((item) => {
+          const next = encodeBinaryValue(item);
+          if (next !== item) changed = true;
+          return next;
+        });
+        return changed ? mapped : val;
+      }
+      let out = null;
+      for (const k of Object.keys(val)) {
+        const orig = val[k];
+        const next = encodeBinaryValue(orig);
+        if (next !== orig) {
+          if (!out) out = { ...val };
+          out[k] = next;
+        }
+      }
+      return out || val;
+    };
+
+    const scene = {
+      rootId: renderGraph.rootId,
+      nodes: [...renderGraph.nodes].map(([id, n]) => [id, encodeBinaryValue(n)]),
+      images: [...renderGraph.images].map(([hash, bytes]) => [
+        hash,
+        Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+      ]),
+      variables: [...renderGraph.variables],
+      variableCollections: [...renderGraph.variableCollections],
+      instanceIndex: [...renderGraph.instanceIndex].map(([id, ids]) => [id, [...ids]]),
+      figKiwiVersion: renderGraph.figKiwiVersion,
+      figSchemaDeflated: renderGraph.figSchemaDeflated
+        ? Buffer.from(
+            renderGraph.figSchemaDeflated.buffer,
+            renderGraph.figSchemaDeflated.byteOffset,
+            renderGraph.figSchemaDeflated.byteLength
+          ).toString('base64')
+        : null,
+      documentColorSpace: renderGraph.documentColorSpace,
+      documentKind: renderGraph.documentKind,
+      enabledLibraries: [...renderGraph.enabledLibraries],
+    };
+
+    return {
+      hitBoxVersion: 2,
+      screenId,
+      rootGraphId: rGraphNodeId,
+      pageId: rPageId,
+      name: rNode.name,
+      type: rNode.type,
+      originX,
+      originY,
+      width,
+      height,
+      subsetNodes: entry.subsetCount,
+      editVersion: this.edits.getScreenEditVersion(screenId),
+      hitBoxes,
+      sources: [...entry.state.sources],
+      scene,
     };
   }
 

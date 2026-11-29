@@ -75,6 +75,52 @@ const handlers = {
     return result;
   },
 
+  async getScreenRegionRender(args) {
+    return service.getScreenRegionRender(args.screenId, args);
+  },
+
+  async getScreenScenePayload(args) {
+    return service.getScreenScenePayload(args.screenId, args);
+  },
+
+  async getHostFontCatalog() {
+    return service.getHostFontCatalog();
+  },
+
+  async getHostFontBytes(args) {
+    return service.getHostFontBytes(args || {});
+  },
+
+  async createScreen(args) {
+    const res = await service.createScreen(args);
+    send({ type: 'event', event: 'document-edited', payload: { kind: 'createScreen', ...res } });
+    send({ type: 'event', event: 'selection-changed', payload: res.selection });
+    return res;
+  },
+
+  async moveNode(args) {
+    const res = await service.moveNode(args);
+    send({ type: 'event', event: 'document-edited', payload: { kind: 'moveNode', ...res } });
+    send({ type: 'event', event: 'selection-changed', payload: res.selection });
+    return res;
+  },
+
+  async undoEdit() {
+    const res = await service.undoEdit();
+    if (res.changed) {
+      send({ type: 'event', event: 'document-edited', payload: { kind: 'undo', ...res } });
+    }
+    return res;
+  },
+
+  async redoEdit() {
+    const res = await service.redoEdit();
+    if (res.changed) {
+      send({ type: 'event', event: 'document-edited', payload: { kind: 'redo', ...res } });
+    }
+    return res;
+  },
+
   async getNodeContext(args) {
     return service.getNodeContext(args.nodeId, args);
   },
@@ -97,6 +143,22 @@ const handlers = {
 
   async getNodeScreenshot(args) {
     return service.getNodeScreenshot(args?.nodeId ?? null, args);
+  },
+
+  async getNodeSvg(args) {
+    return service.getNodeSvg(args?.nodeId ?? null, args);
+  },
+
+  async exportTokens(args) {
+    return service.exportTokens(args || {});
+  },
+
+  async getAssets(args) {
+    return service.getAssets(args || {});
+  },
+
+  async getFontStatus(args) {
+    return service.getFontStatus(args?.nodeId ?? null);
   },
 
   async readAssetFile({ docKey, hash }) {
